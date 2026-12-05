@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable, Iterable
-from contextlib import aclosing
+from contextlib import ExitStack, aclosing
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 from smooth_code.config import AgentSettings
@@ -21,6 +23,7 @@ from smooth_code.llm.base import (
 from smooth_code.security.models import Operation, PermissionMode
 from smooth_code.sessions.journal import SessionJournal
 from smooth_code.tools.base import Tool
+from smooth_code.tools.output_manager import ToolOutputManager
 from smooth_code.tools.registry import ToolRegistry
 from smooth_code.utils.exceptions import AgentError, ProtocolError, SessionError, StepLimitError, TurnTimeoutError
 
@@ -30,11 +33,12 @@ if TYPE_CHECKING:
 
 class AgentLoop:
     def __init__(self, client: AsyncLLMClient, settings: AgentSettings, tools: ToolRegistry | Iterable[Tool], *,
-                 mcp: MCPManager | None = None) -> None:
+                 mcp: MCPManager | None = None, output_manager: ToolOutputManager | None = None) -> None:
         self._client = client
         self._settings = settings
         self._tools = tools if isinstance(tools, ToolRegistry) else ToolRegistry(tools)
         self._mcp = mcp
+        self._output_manager = output_manager
 
     async def run_turn(
         self,
@@ -75,10 +79,19 @@ class AgentLoop:
                 raise TurnTimeoutError("Agent 单轮任务超时。")
 
         try:
-            async with timeout:
-                if journal is not None and prompt is None:
-                    await self._recover(journal, state, retry_tool, skip_tool, check_deadline)
-                final = await self._run(state, stream, on_text, check_deadline, journal)
+            with ExitStack() as stack:
+                outputs = self._output_manager
+                if outputs is None:
+                    if journal is None:
+                        directory = Path(stack.enter_context(TemporaryDirectory(prefix="smooth-code-outputs-")))
+                        outputs = ToolOutputManager(directory, summarize=self._client.complete)
+                    else:
+                        outputs = ToolOutputManager(journal.output_directory, cache_directory=journal.directory)
+                outputs.begin_turn()
+                async with timeout:
+                    if journal is not None and prompt is None:
+                        await self._recover(journal, state, retry_tool, skip_tool, check_deadline)
+                    final = await self._run(state, stream, on_text, check_deadline, journal, outputs, deadline)
         except (TimeoutError, TurnTimeoutError) as error:
             if not timeout.expired() and not isinstance(error, TurnTimeoutError):
                 state.status = TurnStatus.FAILED
@@ -108,16 +121,19 @@ class AgentLoop:
         on_text: Callable[[int, str], None] | None,
         check_deadline: Callable[[], None],
         journal: SessionJournal | None,
+        outputs: ToolOutputManager,
+        deadline: float,
     ) -> CompletionResponse:
         used_ids: set[str] = set()
         for message in state.messages:
             if isinstance(message, AssistantMessage):
                 _add_call_ids(message.tool_calls or [], used_ids)
+        fresh: tuple[str, ...] = ()
         while True:
             check_deadline()
             if state.steps >= self._settings.max_steps:
                 raise StepLimitError("Agent 已达到最大模型步数，任务未完成。")
-            messages = state.messages
+            messages = await outputs.project(state.messages, deadline=deadline, fresh=fresh)
             advertised = {}
             if self._mcp is not None:
                 await self._mcp.refresh()
@@ -169,6 +185,7 @@ class AgentLoop:
                     results.append((self._blocked_mcp(call, advertised) or await self._tools.dispatch(call)))
                 check_deadline()
                 state.messages.extend([message, *results])
+            fresh = tuple(call.id for call in message.tool_calls)
 
     async def _execute_durable(
         self, call: ToolCall, journal: SessionJournal, check_deadline: Callable[[], None], *,

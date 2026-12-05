@@ -1,6 +1,7 @@
 import asyncio
-from contextlib import AsyncExitStack, closing, contextmanager, nullcontext
+from contextlib import AsyncExitStack, ExitStack, closing, contextmanager, nullcontext
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Annotated
 
 import click
@@ -19,6 +20,7 @@ from smooth_code.security.confirmation import TerminalConfirmation, terminal_tex
 from smooth_code.security.models import PermissionMode
 from smooth_code.sessions.manager import SessionManager
 from smooth_code.tools.builtin import create_tool_registry
+from smooth_code.tools.output_manager import ToolOutputManager
 from smooth_code.utils.exceptions import SessionError, SmoothCodeError
 from smooth_code.utils.logger import configure_logging
 
@@ -149,16 +151,18 @@ def _agent(
             session_id = session_id if session_id is not None else manager.create()
             store = manager.open(session_id, secret=secret, secrets=mcp_secrets, writable=True)
 
-        with store as journal:
+        with store as journal, ExitStack() as lifetime:
             mode = permission_mode
             if mode is None and prompt is None and journal is not None:
                 mode = journal.permission_mode
             if mode is None:
                 mode = settings.permissions.mode
             state = TurnState(messages=[system_message] if system_message is not None and journal is None else [])
+            output_directory = (journal.output_directory if journal else
+                                Path(lifetime.enter_context(TemporaryDirectory(prefix="smooth-code-outputs-"))))
             registry = create_tool_registry(
                 workspace, permission_mode=mode, confirm=TerminalConfirmation(stderr, secret=secret),
-                output_directory=journal.output_directory if journal else None, session_output=journal is not None,
+                output_directory=output_directory, session_output=journal is not None,
             )
             if journal is not None:
                 stderr.print(Text(f"会话 {journal.id}"))
@@ -176,7 +180,26 @@ def _agent(
                             report=lambda server, error: stderr.print(Text(terminal_text(f"MCP {server}：{error}"))),
                         ))
                     client = await stack.enter_async_context(AsyncDeepSeekClient(auth, settings.llm, **options))
-                    loop = AgentLoop(client, settings.agent, registry, mcp=mcp)
+                    summary_client = None
+
+                    async def summarize(request: CompletionRequest):
+                        nonlocal summary_client
+                        if summary_client is None:
+                            summary_options = {"record_attempt": journal.summary_attempt} if journal else {}
+                            if mcp_secrets:
+                                summary_options["protected_secrets"] = mcp_secrets
+                            summary_settings = settings.llm.model_copy(update={"max_retries": 0})
+                            summary_client = await stack.enter_async_context(
+                                AsyncDeepSeekClient(auth, summary_settings, **summary_options)
+                            )
+                        return await summary_client.complete(request)
+
+                    outputs = ToolOutputManager(
+                        output_directory, cache_directory=journal.directory if journal else None, summarize=summarize,
+                        secrets=(secret, *mcp_secrets), context_window=settings.llm.context_window,
+                        max_output_tokens=settings.llm.max_output_tokens,
+                    )
+                    loop = AgentLoop(client, settings.agent, registry, mcp=mcp, output_manager=outputs)
                     final = await loop.run_turn(
                         prompt, state=state, stream=stream, on_text=emit, journal=journal, system=system_message,
                         permission_mode=mode, retry_tool=retry_tool, skip_tool=skip_tool,

@@ -11,6 +11,7 @@ from pydantic import Field, JsonValue
 
 from smooth_code.security.models import Operation, ToolAccess
 from smooth_code.tools.base import Tool, ToolInputError
+from smooth_code.tools.output_reader import OutputPage, read_output
 from smooth_code.tools.schemas import Arguments, RelativePath, make_tool
 from smooth_code.tools.workspace import Workspace
 
@@ -70,16 +71,17 @@ class FileTools:
                         FileSearchArguments, self.search_files, access=ToolAccess(Operation.READ, "path"))
         yield make_tool("SearchText", "Find literal text in workspace files and return matching line numbers.",
                         TextSearchArguments, self.search_text, access=ToolAccess(Operation.READ, "path"))
-        yield make_tool("ReadToolOutput", "Read a page of a previously stored output by its relative path.",
-                        TextPage, self.read_output, access=ToolAccess(Operation.READ, "path", output_scope=True))
+        yield make_tool("ReadToolOutput", "Read archived output by relative path and lines, character offset, or literal query.",
+                        OutputPage, self.read_output, access=ToolAccess(Operation.READ, "path", output_scope=True))
 
     async def read_file(self, args: TextPage) -> JsonValue:
         return await _read_page(self.workspace, args)
 
-    async def read_output(self, args: TextPage) -> JsonValue:
+    async def read_output(self, args: OutputPage) -> JsonValue:
         if self.output_workspace is None:
             raise ToolInputError("output_unavailable")
-        return await _read_page(self.output_workspace, args)
+        path = self.output_workspace.file(args.path)
+        return await read_output(path, self.output_workspace.relative(path), args)
 
     async def write_file(self, args: WriteFileArguments) -> JsonValue:
         path = self.workspace.path(args.path)

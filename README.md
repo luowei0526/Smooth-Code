@@ -68,9 +68,25 @@ uv run smooth-code agent --workspace 'D:\Projects\my-project' '找出 README 中
 | `SearchFiles` | 使用相对 glob 查找文件，`**` 可匹配任意目录深度 |
 | `SearchText` | 搜索字面文本，返回路径、行号和匹配预览 |
 | `RunCommand` | 执行受审查的 Python 版本查询，返回 stdout、stderr 和退出码 |
-| `ReadToolOutput` | 从当前会话或调用方注入的输出目录分页读取现有文件。临时运行时返回 `output_unavailable` |
+| `ReadToolOutput` | 按行、字符偏移或关键词读取本次运行归档的工具结果 |
 
 目录和搜索工具最多返回 100 项。文件读取每页默认 200 行，最多返回 64 KiB 的完整文本行。命令清单接受 `python --version` 和 `python -V`，使用 Smooth Code 当前的解释器。命令检查和路径检查在所有模式下生效。
+
+## 工具输出归档
+
+单项输出超过 50,000 个字符时，完整结果保存到 `tool_outputs/`。同一次模型请求返回的多项工具调用合计超过 100,000 个字符时，按输出从大到小归档，直到剩余原文不超过 50,000 个字符。模型收到摘要、相对路径、字符数和文件字节数。持久会话保留原始 transcript 和精简上下文，`--no-session` 使用命令结束时清理的临时目录。
+
+摘要使用独立的 DeepSeek 请求，每轮最多六次、每项最终摘要最多 1,200 字符。超过 500,000 字符的结果在预算允许时使用分段摘要。预算不足、超时或摘要失败时使用确定性的首尾预览。持久会话也记录摘要请求，它们占用整轮时间及 API 用量。
+
+`ReadToolOutput` 支持以下组合。用归档消息中的相对 `path` 读取，每页最多返回 4,000 个字符。
+
+| 用途 | 参数 |
+| --- | --- |
+| 读行范围 | `path`、`start_line`、可选 `end_line` 或 `max_lines`，行号从 1 开始 |
+| 读字符范围 | `path`、`start`、`length`，字符偏移从 0 开始 |
+| 查找字面关键词 | `path`、`query`、可选 `start`、`case_sensitive`、`max_matches` |
+
+按行分页时使用 `next_line`。超长单行或关键词分页使用 `next_offset` 作为下一次调用的 `start`。
 
 ## 权限模式
 

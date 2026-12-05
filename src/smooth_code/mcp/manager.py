@@ -289,15 +289,8 @@ def _fingerprint(inventory: Inventory, tool: RemoteTool) -> str:
 
 
 def _result_payload(result: CallToolResult, secrets: tuple[str, ...]) -> dict:
-    limit = 20_000
     text = "\n".join(block.text for block in result.content if block.type == "text")
-    clean = redact(text, secrets)
-    payload = {"text": clean[:limit], "truncated": len(clean) > limit}
+    payload = {"text": redact(text, secrets), "truncated": False}
     if result.structured_content is not None:
-        data = redact(result.structured_content, secrets)
-        encoded = json.dumps(data, ensure_ascii=False)
-        if len(encoded) + len(payload["text"]) > limit:
-            payload["truncated"] = True
-        else:
-            payload["structured"] = data
+        payload["structured"] = redact(result.structured_content, secrets)
     return payload

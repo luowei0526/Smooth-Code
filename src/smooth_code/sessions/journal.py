@@ -30,7 +30,7 @@ class Record(BaseModel):
 
 
 class Event(BaseModel):
-    kind: Literal["request", "tool_started", "run_status", "recovery"]
+    kind: Literal["request", "summary_request", "tool_started", "run_status", "recovery"]
     turn: int
     step: int
     call_id: str | None = None
@@ -174,11 +174,17 @@ class SessionJournal:
         }))
 
     def request_attempt(self, body: bytes, attempt: int) -> None:
+        self._record_request(body, attempt, kind="request")
+
+    def summary_attempt(self, body: bytes, attempt: int) -> None:
+        self._record_request(body, attempt, kind="summary_request")
+
+    def _record_request(self, body: bytes, attempt: int, *, kind: Literal["request", "summary_request"]) -> None:
         self.check_secret(json.loads(body))
         name = f"request_{self._next_request:06d}.json"
         storage.atomic_bytes(self._request_directory / name, body, replace=False)
         self._next_request += 1
-        self._event("request", file=name, attempt=attempt)
+        self._event(kind, file=name, attempt=attempt)
         self.snapshot()
 
     def response(self, response: CompletionResponse, *, context: bool,
