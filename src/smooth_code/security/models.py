@@ -33,6 +33,7 @@ class ToolAccess:
     output_scope: bool = False
     source: str = "local"
     overwrite_argument: str | None = None
+    parallel_safe: bool = False
 
 
 @dataclass(frozen=True)

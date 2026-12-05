@@ -59,20 +59,20 @@ class FileTools:
 
     def tools(self) -> Iterator[Tool]:
         yield make_tool("ReadFile", "Read a page of a UTF-8 workspace file. Line numbers start at 1.",
-                        TextPage, self.read_file, access=ToolAccess(Operation.READ, "path"))
+                        TextPage, self.read_file, access=ToolAccess(Operation.READ, "path", parallel_safe=True))
         yield make_tool("WriteFile", "Write UTF-8 text at a workspace path. Set overwrite to replace an existing file.",
                         WriteFileArguments, self.write_file,
                         access=ToolAccess(Operation.CREATE, "path", overwrite_argument="overwrite"))
         yield make_tool("EditFile", "Replace one exact occurrence of old_text in a workspace UTF-8 file.",
                         EditFileArguments, self.edit_file, access=ToolAccess(Operation.WRITE, "path"))
         yield make_tool("ListDirectory", "List immediate workspace entries, including their types.",
-                        DirectoryArguments, self.list_directory, access=ToolAccess(Operation.READ, "path"))
+                        DirectoryArguments, self.list_directory, access=ToolAccess(Operation.READ, "path", parallel_safe=True))
         yield make_tool("SearchFiles", "Find files using a glob relative to path. ** matches any directory depth.",
-                        FileSearchArguments, self.search_files, access=ToolAccess(Operation.READ, "path"))
+                        FileSearchArguments, self.search_files, access=ToolAccess(Operation.READ, "path", parallel_safe=True))
         yield make_tool("SearchText", "Find literal text in workspace files and return matching line numbers.",
-                        TextSearchArguments, self.search_text, access=ToolAccess(Operation.READ, "path"))
+                        TextSearchArguments, self.search_text, access=ToolAccess(Operation.READ, "path", parallel_safe=True))
         yield make_tool("ReadToolOutput", "Read archived output by relative path and lines, character offset, or literal query.",
-                        OutputPage, self.read_output, access=ToolAccess(Operation.READ, "path", output_scope=True))
+                        OutputPage, self.read_output, access=ToolAccess(Operation.READ, "path", output_scope=True, parallel_safe=True))
 
     async def read_file(self, args: TextPage) -> JsonValue:
         return await _read_page(self.workspace, args)

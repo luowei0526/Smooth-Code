@@ -8,6 +8,7 @@ from smooth_code.llm.base import AssistantMessage, CompletionRequest, Completion
 from smooth_code.mcp.secrets import redact, variants
 from smooth_code.sessions import storage
 from smooth_code.utils.exceptions import SessionError
+from smooth_code.utils.metrics import Metric, report
 
 SINGLE_LIMIT = 50_000
 BATCH_LIMIT = 100_000
@@ -81,6 +82,7 @@ class ToolOutputManager:
                 path = storage.checked(self.directory / name, missing=True)
                 if not path.exists():
                     storage.atomic_bytes(path, data, replace=False)
+                    report(Metric(category="output_archive", outcome="succeeded"))
                 elif path.read_bytes() != data:
                     raise SessionError("已归档工具输出与原始结果不一致。")
                 archives[index] = (name, len(data))

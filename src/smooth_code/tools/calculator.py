@@ -44,5 +44,5 @@ CALCULATOR = Tool(
         parameters=CalculatorArguments.model_json_schema(),
     )),
     run=calculate,
-    access=ToolAccess(Operation.PURE),
+    access=ToolAccess(Operation.PURE, parallel_safe=True),
 )

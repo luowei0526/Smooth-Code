@@ -29,6 +29,7 @@ from smooth_code.llm.base import (
 )
 from smooth_code.llm.tokens import RequestMeasure, TokenCounter, encode_payload
 from smooth_code.utils.exceptions import APIError, ProtocolError, RequestError
+from smooth_code.utils.metrics import track
 
 logger = logging.getLogger(__name__)
 
@@ -97,8 +98,8 @@ class _DeepSeekRequest:
 
     def _encode(self, request: CompletionRequest, stream: bool) -> tuple[dict[str, str], bytes]:
         measure = self.measure(request, stream=stream)
-        logger.info("LLM request %s: input_tokens=%d method=%s input_budget=%s",
-                    self._purpose, measure.estimate.tokens, measure.estimate.method, measure.input_budget)
+        logger.info("LLM input_tokens=%d method=%s input_budget=%s",
+                    measure.estimate.tokens, measure.estimate.method, measure.input_budget)
         if not measure.fits:
             raise RequestError(f"请求预计使用 {measure.estimate.tokens} Token，"
                                f"超过模型输入预算 {measure.input_budget} Token。")
@@ -151,28 +152,32 @@ class DeepSeekClient(_DeepSeekRequest):
 
     def _request(self, request: CompletionRequest, *, stream: bool) -> Generator[StreamEvent, None, None]:
         headers, body = self._encode(request, stream)
+        estimate = self.counter.count(body).tokens
         emitted = False
         for attempt in range(self._settings.max_retries + 1):
             result = None
-            try:
-                with self._http.stream("POST", self._endpoint, headers=headers, content=body) as response:
-                    if not response.is_success:
-                        failure = _status_failure(response)
-                    elif stream:
-                        for event in _stream_events(response):
-                            if isinstance(event, CompletionResponse):
-                                result = event
-                            else:
-                                emitted = True
-                                yield event
-                    else:
-                        result = _parse_completion(response.read())
-            except httpx.RequestError as error:
-                failure = _transport_failure(error)
-            else:
+            with track("llm", self._purpose, attempt=attempt + 1, input_estimate=estimate) as timing:
+                try:
+                    with self._http.stream("POST", self._endpoint, headers=headers, content=body) as response:
+                        if not response.is_success:
+                            failure = _status_failure(response)
+                        elif stream:
+                            for event in _stream_events(response):
+                                if isinstance(event, CompletionResponse):
+                                    result = event
+                                else:
+                                    emitted = True
+                                    yield event
+                        else:
+                            result = _parse_completion(response.read())
+                except httpx.RequestError as error:
+                    failure = _transport_failure(error)
+                    result = None
                 if result is not None:
-                    yield result
-                    return
+                    timing.outcome, timing.usage = "succeeded", result.usage
+            if result is not None:
+                yield result
+                return
             self._sleep(self._retry_delay(failure, attempt, emitted))
 
 
@@ -214,31 +219,35 @@ class AsyncDeepSeekClient(_DeepSeekRequest):
 
     async def _request(self, request: CompletionRequest, *, stream: bool) -> AsyncGenerator[StreamEvent, None]:
         headers, body = self._encode(request, stream)
+        estimate = self.counter.count(body).tokens
         emitted = False
         for attempt in range(self._settings.max_retries + 1):
             if self._record_attempt is not None:
                 self._record_attempt(body, attempt + 1)
             result = None
-            try:
-                async with self._http.stream("POST", self._endpoint, headers=headers, content=body) as response:
-                    if not response.is_success:
-                        failure = _status_failure(response)
-                    elif stream:
-                        async with aclosing(_async_stream_events(response)) as events:
-                            async for event in events:
-                                if isinstance(event, CompletionResponse):
-                                    result = event
-                                else:
-                                    emitted = True
-                                    yield event
-                    else:
-                        result = _parse_completion(await response.aread())
-            except httpx.RequestError as error:
-                failure = _transport_failure(error)
-            else:
+            with track("llm", self._purpose, attempt=attempt + 1, input_estimate=estimate) as timing:
+                try:
+                    async with self._http.stream("POST", self._endpoint, headers=headers, content=body) as response:
+                        if not response.is_success:
+                            failure = _status_failure(response)
+                        elif stream:
+                            async with aclosing(_async_stream_events(response)) as events:
+                                async for event in events:
+                                    if isinstance(event, CompletionResponse):
+                                        result = event
+                                    else:
+                                        emitted = True
+                                        yield event
+                        else:
+                            result = _parse_completion(await response.aread())
+                except httpx.RequestError as error:
+                    failure = _transport_failure(error)
+                    result = None
                 if result is not None:
-                    yield result
-                    return
+                    timing.outcome, timing.usage = "succeeded", result.usage
+            if result is not None:
+                yield result
+                return
             await self._sleep(self._retry_delay(failure, attempt, emitted))
 
 

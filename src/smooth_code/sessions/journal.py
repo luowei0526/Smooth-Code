@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 import os
 import re
 from datetime import UTC, datetime
@@ -16,6 +17,9 @@ from smooth_code.security.models import Operation, PermissionMode, ToolAccess
 from smooth_code.sessions import storage
 from smooth_code.tools.base import ToolInputError
 from smooth_code.utils.exceptions import SessionError
+from smooth_code.utils.metrics import Metric
+
+logger = logging.getLogger(__name__)
 
 
 class Record(BaseModel):
@@ -34,7 +38,7 @@ type RequestKind = Literal["request", "summary_request", "context_summary_reques
 
 
 class Event(BaseModel):
-    kind: RequestKind | Literal["tool_started", "run_status", "recovery", "context"]
+    kind: RequestKind | Literal["tool_started", "run_status", "recovery", "context", "metric"]
     turn: int
     step: int
     call_id: str | None = None
@@ -45,6 +49,7 @@ class Event(BaseModel):
     attempt: int | None = None
     input_tokens: int | None = None
     token_count_method: str | None = None
+    metric: Metric | None = None
 
 
 def now() -> str:
@@ -87,7 +92,32 @@ class SessionJournal:
 
     @property
     def messages(self) -> list[Message]:
-        return [row.message for row in self.records if row.context]
+        return [row.message for row in self.context_records()]
+
+    def context_records(self) -> list[Record]:
+        rows = []
+        results = []
+        order: dict[str, int] = {}
+        for row in self.records:
+            if not row.context:
+                continue
+            if isinstance(row.message, ToolMessage):
+                results.append(row)
+                continue
+            if results:
+                rows.extend(sorted(results, key=lambda item: order.get(item.message.tool_call_id, len(order))))
+                results.clear()
+            rows.append(row)
+            calls = row.message.tool_calls if isinstance(row.message, AssistantMessage) else None
+            order = {call.id: index for index, call in enumerate(calls or ())}
+        rows.extend(sorted(results, key=lambda item: order.get(item.message.tool_call_id, len(order))))
+        return rows
+
+    def record_metric(self, metric: Metric) -> None:
+        try:
+            self._event("metric", metric=metric)
+        except (OSError, SessionError):
+            logger.warning("Could not save session metrics.")
 
     @property
     def accepted_steps(self) -> int:
@@ -256,7 +286,9 @@ class SessionJournal:
 
     def _event(self, kind: str, **fields) -> None:
         event = Event(kind=kind, turn=self.turn, step=self.step, **fields)
-        row = self._clean(event.model_dump(mode="json", exclude_none=True))
+        row = event.model_dump(mode="json", exclude_none=True)
+        if kind != "metric":
+            row = self._clean(row)
         sanitized = Event.model_validate(row)
         storage.append(self._events, row | {"at": now()})
         self.events.append(sanitized)

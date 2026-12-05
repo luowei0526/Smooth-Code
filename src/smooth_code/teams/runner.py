@@ -14,6 +14,7 @@ from smooth_code.teams.models import Plan, Task, TaskProgress, TaskStatus, TeamS
 from smooth_code.teams.process import run_process
 from smooth_code.teams.store import TeamStore, checked_directory
 from smooth_code.utils.exceptions import SessionError, SmoothCodeError, TeamError
+from smooth_code.utils.metrics import Metric, report
 
 _PARALLEL = 3
 _TEST_TIMEOUT = 300
@@ -89,6 +90,7 @@ class TeamRun:
                 for task in self.state.tasks.values():
                     if task.status in ("pending", "running"):
                         task.status = "cancelled"
+                        report(Metric(category="subagent", outcome="cancelled"))
                 raise
             except Exception as error:
                 self.state.status = "failed"
@@ -97,6 +99,7 @@ class TeamRun:
                     if task.status in ("pending", "running"):
                         task.status = "blocked"
                         task.reason = "团队执行已停止。"
+                        report(Metric(category="subagent", outcome="blocked"))
                 if not isinstance(error, SmoothCodeError):
                     raise
             finally:
@@ -261,6 +264,8 @@ class TeamRun:
         entry.status = status
         entry.reason = self.actors.safe(reason) if reason else None
         self.store.save(self.state)
+        if status != "pending":
+            report(Metric(category="subagent", outcome="started" if status == "running" else status))
         self.progress(f"{task.task_id} {status}" + (f" · {entry.reason}" if entry.reason else ""))
 
     @staticmethod

@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack, aclosing
+from itertools import groupby, islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
@@ -30,6 +31,7 @@ from smooth_code.tools.base import Tool
 from smooth_code.tools.output_manager import ToolOutputManager
 from smooth_code.tools.registry import ToolRegistry
 from smooth_code.utils.exceptions import AgentError, ProtocolError, SessionError, StepLimitError, TurnTimeoutError
+from smooth_code.utils.metrics import Metric, observe_metrics, report, track
 
 if TYPE_CHECKING:
     from smooth_code.mcp.manager import MCPManager
@@ -91,6 +93,8 @@ class AgentLoop:
 
         try:
             with ExitStack() as stack:
+                if journal is not None:
+                    stack.enter_context(observe_metrics(journal=journal.record_metric))
                 outputs = self._output_manager
                 if outputs is None:
                     if journal is None:
@@ -156,6 +160,7 @@ class AgentLoop:
             state.status = TurnStatus.SUCCEEDED
         finally:
             if journal is not None:
+                state.messages[:] = journal.messages
                 journal.status(state.status.value)
         return final
 
@@ -180,7 +185,8 @@ class AgentLoop:
             check_deadline()
             if state.steps >= self._settings.max_steps:
                 raise StepLimitError("Agent 已达到最大模型步数，任务未完成。")
-            messages = await outputs.project(state.messages, deadline=deadline, fresh=fresh)
+            raw = journal.messages if journal is not None else state.messages
+            messages = await outputs.project(raw, deadline=deadline, fresh=fresh)
             advertised = {}
             if self._mcp is not None:
                 await self._mcp.refresh()
@@ -198,6 +204,7 @@ class AgentLoop:
             state.steps += 1
             if journal is not None:
                 journal.step = state.steps
+            report(Metric(category="agent_step", outcome="started"))
             if stream:
                 response = await self._stream(request, state.steps, on_text, check_deadline)
             else:
@@ -228,18 +235,55 @@ class AgentLoop:
             if state.steps >= self._settings.max_steps:
                 raise StepLimitError("Agent 已达到最大模型步数，任务未完成。")
 
-            if journal is not None:
-                for call in message.tool_calls:
-                    check_deadline()
-                    state.messages.append(await self._execute_durable(call, journal, check_deadline, advertised=advertised))
-            else:
-                results: list[ToolMessage] = []
-                for call in message.tool_calls:
-                    check_deadline()
-                    results.append((self._blocked_mcp(call, advertised) or await self._tools.dispatch(call)))
+            async def execute(call: ToolCall) -> ToolMessage:
                 check_deadline()
-                state.messages.extend([message, *results])
+                if journal is not None:
+                    return await self._execute_durable(call, journal, check_deadline, advertised=advertised)
+                return await self._dispatch(call, advertised)
+
+            results = await self._execute_batch(message.tool_calls, execute)
+            check_deadline()
+            if journal is None:
+                state.messages.append(message)
+            state.messages.extend(results)
             fresh = tuple(call.id for call in message.tool_calls)
+
+    def _parallel_safe(self, call: ToolCall) -> bool:
+        tool = self._tools.get(call.function.name)
+        access = tool.access if tool is not None else None
+        return bool(access and access.parallel_safe and access.source == "local"
+                    and access.operation in (Operation.PURE, Operation.READ)
+                    and not call.function.name.startswith("mcp_"))
+
+    async def _execute_batch(self, calls: list[ToolCall], execute) -> list[ToolMessage]:
+        results = []
+        for parallel, group in groupby(calls, key=self._parallel_safe):
+            if not parallel:
+                for call in group:
+                    results.append(await execute(call))
+                continue
+            while chunk := list(islice(group, 4)):
+                if len(chunk) == 1:
+                    results.append(await execute(chunk[0]))
+                    continue
+                tasks = [asyncio.create_task(execute(call)) for call in chunk]
+                try:
+                    results.extend(await asyncio.gather(*tasks))
+                except BaseException:
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
+        return results
+
+    async def _dispatch(self, call: ToolCall, advertised: dict[str, str], *, before_execute=None) -> ToolMessage:
+        with track("tool", call.function.name) as timing:
+            result = self._blocked_mcp(call, advertised) or await self._tools.dispatch(
+                call, before_execute=before_execute,
+            )
+            if json.loads(result.content).get("ok") is True:
+                timing.outcome = "succeeded"
+            return result
 
     async def _execute_durable(
         self, call: ToolCall, journal: SessionJournal, check_deadline: Callable[[], None], *,
@@ -254,7 +298,7 @@ class AgentLoop:
             check_deadline()
             started = True
 
-        result = self._blocked_mcp(call, advertised) or await self._tools.dispatch(call, before_execute=before_execute)
+        result = await self._dispatch(call, advertised, before_execute=before_execute)
         if retry and not started:
             error = json.loads(result.content).get("error", "tool_not_started")
             raise SessionError(f"重试未开始（{error}），先前调用结果仍未知。")

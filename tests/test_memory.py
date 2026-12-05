@@ -17,6 +17,7 @@ from smooth_code.memory import manager as memory_module
 from smooth_code.memory.manager import MemoryManager
 from smooth_code.memory.store import Entry, MemoryStore, Scope, Source
 from smooth_code.sessions import storage
+from smooth_code.sessions.manager import SessionManager
 from smooth_code.tools.base import ToolInputError
 from smooth_code.tools.workspace import Workspace
 from smooth_code.utils.exceptions import MemoryStoreError
@@ -139,6 +140,7 @@ def test_memory_extracts_recalls_deduplicates_and_isolates_projects(homes, auth,
     audit = list(storage.read_lines(directory / "events.jsonl"))
     memory_events = [row for row in audit if row["kind"] == "memory_update_request"]
     assert len(memory_events) == 1 and memory_events[0]["input_tokens"] > 0
+    assert SessionManager(one).status(directory.name)["metrics"]["memory_updates"] == 1
     assert [row["message"]["role"] for row in storage.read_lines(directory / "transcript.jsonl")] == [
         "system", "user", "assistant",
     ]
@@ -150,6 +152,7 @@ def test_memory_extracts_recalls_deduplicates_and_isolates_projects(homes, auth,
     duplicate = _run(one, task)
     assert duplicate.exit_code == 0, (duplicate.exception, duplicate.stderr)
     assert project_file.read_bytes() == original_bytes
+    assert SessionManager(one).status(_session(duplicate, one).name)["metrics"]["memory_updates"] == 0
     assert len(analyses) == 2
 
     project, task = two, "在另一个项目查询"

@@ -23,9 +23,10 @@ from smooth_code.sessions.journal import SessionJournal
 from smooth_code.tools.base import Tool, ToolInputError
 from smooth_code.tools.schemas import Arguments, make_tool
 from smooth_code.utils.exceptions import AgentError, APIError, ProtocolError, RequestError, SessionError
+from smooth_code.utils.metrics import Metric, report
 
 logger = logging.getLogger(__name__)
-_RECENT_TURNS = 5
+RECENT_TURNS = 5
 _SUMMARY_BATCH_TOKENS = 64_000
 _SUMMARY_REPAIRS = 2
 _SUMMARY_INSTRUCTIONS = (
@@ -126,25 +127,27 @@ class ContextManager:
 
     async def prepare(
         self, messages: list[Message], *, build: Callable[[list[Message]], CompletionRequest], stream: bool,
+        force: bool = False,
     ) -> CompletionRequest:
         if self._journal is None:
             entries = [_Entry(seq, message) for seq, message in enumerate(messages, 1)]
         else:
-            rows = (row for row in self._journal.records if row.context)
+            rows = self._journal.context_records()
             entries = [_Entry(row.seq, message) for row, message in zip(rows, messages, strict=True)]
         first_system = next((entry for entry in entries if isinstance(entry.message, SystemMessage)), None)
         remaining = [entry for entry in entries if entry.seq > self._covered and entry is not first_system]
         turns = _whole_turns(remaining)
         before = build(self._messages(first_system, self._summary, remaining))
         measured = self._measure(before, stream)
-        if measured.estimate.tokens < self._threshold and measured.fits:
+        if not force and measured.estimate.tokens < self._threshold and measured.fits:
             return before
 
         # The watermark may only advance over a contiguous prefix of complete turns.
-        eligible_count = sum(turn.completed for turn in turns) - _RECENT_TURNS
+        eligible_count = sum(turn.completed for turn in turns) - RECENT_TURNS
         eligible = list(takewhile(lambda turn: turn.completed, turns[:max(0, eligible_count)]))
         if not eligible:
-            self._require_fit(measured)
+            if not force:
+                self._require_fit(measured)
             return before
         covered = eligible[-1].entries[-1].seq
         try:
@@ -154,11 +157,14 @@ class ContextManager:
             updated = self._measure(after, stream)
             if updated.estimate.tokens >= measured.estimate.tokens:
                 raise _CannotSummarize
-            self._require_fit(updated)
+            if not force:
+                self._require_fit(updated)
             self._commit(covered, summary, measured, updated)
         except (APIError, RequestError, _CannotSummarize):
             if self._journal is not None:
                 self._journal.context_event("fallback", measured.estimate)
+            if force:
+                raise AgentError("手动压缩未生成有效且更短的摘要，现有会话已保留。") from None
             self._require_fit(measured)
             if measured.input_budget is None:
                 raise AgentError("上下文摘要压缩失败，模型窗口未知。请配置 llm.context_window 后恢复会话。") from None
@@ -166,6 +172,10 @@ class ContextManager:
                            measured.estimate.tokens)
             return before
         return after
+
+    @property
+    def covered_through_seq(self) -> int:
+        return self._covered
 
     def _messages(
         self, first_system: _Entry | None, summary: ContextSummary | None, retained: list[_Entry],
@@ -265,6 +275,7 @@ class ContextManager:
         except OSError:
             raise SessionError("无法提交上下文摘要及压缩快照。") from None
         self._covered, self._summary = covered, summary
+        report(Metric(category="context", outcome="succeeded"))
         if self._journal is not None:
             self._journal.context_event("compressed", after.estimate, file=files["after"])
         logger.info("Context compressed from %d to %d estimated input tokens.",

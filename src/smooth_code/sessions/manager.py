@@ -6,9 +6,12 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
+from pydantic import ValidationError
+
 from smooth_code.sessions import storage
 from smooth_code.sessions.journal import SessionJournal, now
 from smooth_code.utils.exceptions import SessionError
+from smooth_code.utils.metrics import Metric, summarize
 
 _ID = re.compile(r"session_[0-9a-f]{32}")
 
@@ -72,6 +75,26 @@ class SessionManager:
                 entries.append(metadata | {"status": state.get("status", "unknown")})
             return sorted(entries, key=lambda item: (item["created_at"], item["id"]), reverse=True)
 
+    def status(self, identifier: str) -> dict:
+        with _storage_errors():
+            directory = self._session_directory(identifier)
+            self._metadata(directory)
+            state = storage.read_json(directory / "state.json")
+            try:
+                metrics = summarize(
+                    Metric.model_validate(row.get("metric"))
+                    for row in storage.read_lines(directory / "events.jsonl")
+                    if row.get("kind") == "metric"
+                )
+            except ValidationError:
+                raise SessionError("会话指标记录格式无效。") from None
+            return {
+                "id": identifier, "status": state.get("status"), "turn": state.get("turn"),
+                "model_steps": state.get("model_steps"), "incomplete": state.get("incomplete"),
+                "permission_mode": state.get("permission_mode"), "updated_at": state.get("updated_at"),
+                "pending_tools": len(state.get("pending_tool_calls") or []), "metrics": metrics,
+            }
+
     def export(self, identifier: str, destination: Path) -> None:
         with self.open(identifier) as journal:
             target = destination.absolute()
@@ -108,14 +131,16 @@ class SessionManager:
                 return False
         return True
 
-    @contextmanager
-    def _locked(self, identifier: str) -> Iterator[Path]:
+    def _session_directory(self, identifier: str) -> Path:
         if not _ID.fullmatch(identifier):
             raise SessionError("会话 ID 格式无效。")
         if not self._base(create=False):
             raise SessionError("会话不存在。")
-        directory = self.root / identifier
-        storage.checked(directory, directory=True)
+        return storage.checked(self.root / identifier, directory=True)
+
+    @contextmanager
+    def _locked(self, identifier: str) -> Iterator[Path]:
+        directory = self._session_directory(identifier)
         locks = self.root / ".locks"
         locks.mkdir(mode=0o700, exist_ok=True)
         storage.checked(locks, directory=True)

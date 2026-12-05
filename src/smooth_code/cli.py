@@ -1,4 +1,7 @@
 import asyncio
+import json
+import shlex
+import sys
 from contextlib import AsyncExitStack, ExitStack, closing, contextmanager, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,6 +13,7 @@ from rich.console import Console
 from rich.text import Text
 
 from smooth_code.config import load_auth, load_settings
+from smooth_code.core.context import RECENT_TURNS, ContextManager
 from smooth_code.core.loop import AgentLoop
 from smooth_code.core.state import TurnState, TurnStatus
 from smooth_code.llm.base import CompletionRequest, ContentDelta, Message, SystemMessage, UserMessage
@@ -27,6 +31,7 @@ from smooth_code.tools.builtin import create_tool_registry
 from smooth_code.tools.output_manager import ToolOutputManager
 from smooth_code.utils.exceptions import MemoryStoreError, SessionError, SmoothCodeError
 from smooth_code.utils.logger import configure_logging
+from smooth_code.utils.metrics import Metric, observe_metrics
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_enable=False, add_completion=False)
 sessions = typer.Typer(no_args_is_help=True, help="管理当前工作区的会话。")
@@ -128,7 +133,7 @@ def resume_session(
 def _agent(
     prompt: str | None, stream: bool, system: str | None, workspace: Path | None,
     permission_mode: PermissionMode | None, session_id: str | None, *, no_session: bool = False,
-    retry_tool: str | None = None, skip_tool: str | None = None, no_mcp: bool = False,
+    retry_tool: str | None = None, skip_tool: str | None = None, no_mcp: bool = False, progress: bool | None = None,
 ) -> None:
     stdout = Console()
     stderr = Console(stderr=True)
@@ -148,6 +153,15 @@ def _agent(
         if line_open:
             stdout.print()
             line_open = False
+
+    def display(metric: Metric) -> None:
+        if metric.category != "tool":
+            return
+        finish_line()
+        label = {"started": "开始", "succeeded": "完成", "failed": "失败", "cancelled": "取消",
+                 "blocked": "阻止"}[metric.outcome]
+        elapsed = f" · {metric.elapsed_ms} ms" if metric.elapsed_ms is not None else ""
+        stderr.print(Text(f"工具 {metric.label} · {label}{elapsed}"))
 
     state = TurnState()
     try:
@@ -250,7 +264,9 @@ def _agent(
                             max_output_tokens=output_limit,
                         )
 
-            asyncio.run(run())
+            with observe_metrics(journal=journal.record_metric if journal is not None else None,
+                                 display=display if (stderr.is_terminal if progress is None else progress) else None):
+                asyncio.run(run())
     except KeyboardInterrupt:
         if state.status is TurnStatus.SUCCEEDED:
             return
@@ -315,6 +331,160 @@ def show_session(identifier: str, workspace: WorkspaceOption = None) -> None:
             typer.echo(terminal_text(row.model_dump_json(exclude_none=True)))
 
 
+@sessions.command("status")
+def session_status(identifier: str, workspace: WorkspaceOption = None) -> None:
+    """查看会话的最近状态和已记录的累计指标。"""
+    with _cli_errors():
+        info = SessionManager(workspace or Path.cwd()).status(identifier)
+        typer.echo(json.dumps(info, ensure_ascii=False, indent=2))
+
+
+@sessions.command("compact")
+def compact_session(identifier: str, workspace: WorkspaceOption = None) -> None:
+    """手动压缩已完成会话中较早的历史。"""
+    async def compact() -> None:
+        project = Path.cwd()
+        manager = SessionManager(workspace or project)
+        settings = load_settings(project)
+        configure_logging(settings.logging.level)
+        state = manager.status(identifier)
+        if not state["incomplete"] and isinstance(state["turn"], int) and state["turn"] <= RECENT_TURNS:
+            typer.echo("没有可压缩的历史。")
+            return
+        auth = load_auth(project)
+        secret = auth.api_key.get_secret_value()
+        protected = configured_secrets()
+        counter = TokenCounter(project / "deepseek_v4_tokenizer" / "tokenizer.json")
+        with manager.open(identifier, secret=secret, secrets=protected, writable=True) as journal:
+            if journal.incomplete:
+                raise SessionError("请先恢复会话中的未完成任务。")
+            if not journal.messages:
+                typer.echo("没有可压缩的历史。")
+                return
+            llm = settings.llm.model_copy(update={"max_retries": 0})
+            async with AsyncDeepSeekClient(
+                auth, llm, counter=counter, protected_secrets=protected, purpose="context_summary",
+                record_attempt=lambda body, attempt: journal.context_summary_attempt(body, attempt, counter.count(body)),
+            ) as client:
+                limit = min(8192, settings.llm.max_output_tokens or 8192)
+                if client.context_window is not None:
+                    limit = min(limit, max(1, client.context_window // 8))
+                context = ContextManager(
+                    settings.context, measure=lambda request, stream: client.measure(request, stream=stream),
+                    summarize=client.complete, output_tokens=limit, directory=journal.directory, journal=journal,
+                )
+                before = context.covered_through_seq
+                outputs = ToolOutputManager(journal.output_directory, cache_directory=journal.directory,
+                                            secrets=(secret, *protected))
+                timeout = settings.agent.turn_timeout_seconds
+                deadline = asyncio.get_running_loop().time() + timeout
+                with observe_metrics(journal=journal.record_metric):
+                    try:
+                        async with asyncio.timeout_at(deadline):
+                            history = await outputs.project(journal.messages, deadline=deadline)
+                            await context.prepare(history, build=lambda messages: CompletionRequest(messages=messages),
+                                                  stream=False, force=True)
+                    except TimeoutError:
+                        raise SessionError("手动压缩超时。") from None
+                typer.echo("已保存压缩后的摘要。" if context.covered_through_seq != before else "没有可压缩的历史。")
+
+    with _cli_errors():
+        asyncio.run(compact())
+
+
+_SHELL_HELP = (
+    "/new 创建会话  /sessions 列出会话  /use ID 切换会话\n"
+    "/resume [ID] [--retry-tool CALL_ID | --skip-tool CALL_ID] 恢复未完成的任务\n"
+    "/permission [default|plan|trust] 查看或切换权限  /memory [user|project] 查看长期记忆\n"
+    "/compact [ID] 手动压缩  /status [ID] 查看状态  /help 显示帮助  /exit 退出"
+)
+
+
+@app.command()
+def shell(workspace: WorkspaceOption = None, stream: StreamOption = True,
+          no_mcp: Annotated[bool, typer.Option("--no-mcp", help="不连接 MCP 服务。")] = False) -> None:
+    """打开可跨会话工作的交互终端。"""
+    console = Console()
+    workspace = workspace or Path.cwd()
+    with _cli_errors():
+        manager = SessionManager(workspace)
+        mode = load_settings(Path.cwd()).permissions.mode
+    active: str | None = None
+
+    def selected(args: list[str]) -> str:
+        if len(args) > 1:
+            raise SessionError("只接受一个会话 ID。")
+        identifier = args[0] if args else active
+        if identifier is None:
+            raise SessionError("请先创建或选择会话。")
+        return identifier
+
+    console.print(Text("Smooth Code · /help 查看命令"))
+    while True:
+        try:
+            line = console.input(Text("smooth-code> "))
+        except (EOFError, KeyboardInterrupt):
+            return
+        if not line.strip():
+            continue
+        try:
+            if not line.lstrip().startswith("/"):
+                if active is None:
+                    active = manager.create()
+                _agent(line, stream, None, workspace, mode, active, no_mcp=no_mcp, progress=True)
+                continue
+            try:
+                command, *args = shlex.split(line)
+            except ValueError:
+                raise SessionError("命令引号不完整。") from None
+            if command == "/exit" and not args:
+                return
+            if command == "/help" and not args:
+                console.print(Text(_SHELL_HELP))
+            elif command == "/new" and not args:
+                active = manager.create()
+                console.print(Text(active))
+            elif command == "/sessions" and not args:
+                for row in manager.list():
+                    marker = "*" if row["id"] == active else " "
+                    console.print(Text(f'{marker} {row["id"]}  {row["status"]}'))
+            elif command == "/use" and len(args) == 1:
+                manager.status(args[0])
+                active = args[0]
+                console.print(Text(active))
+            elif command == "/resume":
+                flags = ("--retry-tool", "--skip-tool")
+                target = [args.pop(0)] if args and not args[0].startswith("--") else []
+                if args and (len(args) != 2 or args[0] not in flags or args[1].startswith("--")):
+                    raise SessionError("请为一次恢复选择一个重试或跳过的工具调用 ID。")
+                identifier = selected(target)
+                manager.status(identifier)
+                active = identifier
+                _agent(None, stream, None, workspace, None, active, no_mcp=no_mcp, progress=True,
+                       retry_tool=args[1] if args and args[0] == flags[0] else None,
+                       skip_tool=args[1] if args and args[0] == flags[1] else None)
+            elif command == "/permission" and len(args) <= 1:
+                if args:
+                    mode = PermissionMode(args[0])
+                console.print(Text(f"当前终端的权限模式 {mode.value}"))
+            elif command == "/memory" and len(args) <= 1:
+                show_memory(Scope(args[0]) if args else Scope.PROJECT, workspace)
+            elif command == "/compact":
+                compact_session(selected(args), workspace)
+            elif command == "/status":
+                session_status(selected(args), workspace)
+            else:
+                raise SessionError("命令或参数无效。请使用 /help 查看用法。")
+        except typer.Exit:
+            continue
+        except KeyboardInterrupt:
+            typer.echo("已中断当前操作。", err=True)
+        except ValueError:
+            typer.echo("未知的权限模式或记忆范围。", err=True)
+        except SmoothCodeError as error:
+            typer.echo(terminal_text(str(error), multiline=True), err=True)
+
+
 @sessions.command("export")
 def export_session(
     identifier: str, output: Annotated[Path, typer.Option(help="UTF-8 JSONL 导出文件。")], workspace: WorkspaceOption = None,
@@ -351,6 +521,8 @@ def _cli_errors():
 
 def main() -> None:
     try:
+        if len(sys.argv) == 1 and sys.stdin.isatty() and sys.stdout.isatty():
+            raise SystemExit(app(["shell"], standalone_mode=False))
         raise SystemExit(app(standalone_mode=False))
     except (click.Abort, KeyboardInterrupt):
         raise SystemExit(130) from None

@@ -17,6 +17,7 @@ from smooth_code.teams.models import Plan, TeamState, task_branch, worktree_path
 from smooth_code.teams.runner import TeamRun, TestCommand
 from smooth_code.teams.store import TeamStore, checked_directory
 from smooth_code.utils.exceptions import SmoothCodeError, TeamError
+from smooth_code.utils.logger import configure_logging
 
 team_commands = typer.Typer(no_args_is_help=True, help="计划、运行、查看和清理 Agent Teams。")
 Workspace = Annotated[Path | None, typer.Option(help="Git 仓库根目录，默认为当前目录。")]
@@ -61,6 +62,7 @@ def run_team(
         command = TestCommand(test_command_json)
         project = Path.cwd()
         settings = load_settings(project)
+        configure_logging(settings.logging.level)
         actors = Actors(load_auth(project), settings,
                         TokenCounter(project / "deepseek_v4_tokenizer" / "tokenizer.json"), configured_secrets())
         actors.inspect(json.dumps(command.argv, ensure_ascii=False))

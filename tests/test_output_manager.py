@@ -223,6 +223,8 @@ def test_cli_summary_audit_and_ephemeral_reader_cleanup(workspace, auth, monkeyp
         "request", "summary_request", "request", "request",
     ]
     assert json.loads((directory / "state.json").read_bytes())["model_steps"] == 3
+    metrics = SessionManager(workspace).status(directory.name)["metrics"]
+    assert metrics["output_archives"] == 1 and metrics["llm_attempts"] == 4
 
 
 def test_archive_failure_stops_model_and_recovery_reuses_committed_result(workspace, auth, monkeypatch):

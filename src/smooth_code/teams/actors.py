@@ -19,6 +19,7 @@ from smooth_code.tools.builtin import create_tool_registry
 from smooth_code.tools.workspace import Workspace
 from smooth_code.teams.models import Plan, Review
 from smooth_code.utils.exceptions import TeamError
+from smooth_code.utils.metrics import observe_metrics
 
 _REVIEW_LIMIT = 70_000
 _CREDENTIAL = re.compile(
@@ -97,8 +98,9 @@ class Actors:
             journal.begin(UserMessage(content=prompt), PermissionMode.PLAN, SystemMessage(content=instruction))
             journal.step = 1
             try:
-                async with self.client("team_review", journal) as client:
-                    return await self._structured(client, Review, instruction, prompt, journal=journal)
+                with observe_metrics(journal=journal.record_metric):
+                    async with self.client("team_review", journal) as client:
+                        return await self._structured(client, Review, instruction, prompt, journal=journal)
             except ValidationError:
                 journal.status("failed")
                 return Review(accepted=False, findings="模型未生成有效的审查结论。")

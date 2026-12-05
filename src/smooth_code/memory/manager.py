@@ -25,6 +25,7 @@ from smooth_code.sessions.journal import SessionJournal
 from smooth_code.tools.base import Tool, ToolInputError
 from smooth_code.tools.schemas import Arguments, make_tool
 from smooth_code.utils.exceptions import MemoryStoreError
+from smooth_code.utils.metrics import Metric, report
 
 logger = logging.getLogger(__name__)
 UPDATE_TIMEOUT_SECONDS = 10
@@ -249,12 +250,19 @@ class MemoryManager:
             raise MemoryStoreError("记忆分析没有返回完整结果。")
         proposal = _Proposal.model_validate_json(response.message.content or "")
         changes = self._apply(proposal.operations, bases, inventory, sources, journal.id)
+        changed = False
         for scope, entries in changes.items():
+            if tuple(entries) == bases[scope].entries:
+                continue
             try:
                 if not self._stores[scope].commit(bases[scope], tuple(entries)):
                     logger.info("Long-term memory changed during analysis. Skipped stale update.")
+                else:
+                    changed = True
             except MemoryStoreError:
                 logger.warning("A long-term memory scope could not be saved.")
+        if changed:
+            report(Metric(category="memory", outcome="succeeded"))
 
     def _apply(
         self, operations: list[Change], bases: dict[Scope, Snapshot],

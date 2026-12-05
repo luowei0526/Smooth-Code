@@ -1,6 +1,6 @@
 # Smooth Code
 
-Smooth Code 是一个使用 DeepSeek API 的终端客户端，支持单次对话、流式输出和可调用计算器的 Agent Loop。
+Smooth Code 是一个使用 DeepSeek API 的终端 Coding Agent，支持流式工具调用、持久会话、MCP、长期记忆和 Agent Teams。
 
 ## 安装与运行
 
@@ -21,6 +21,21 @@ uv run smooth-code chat --no-stream --system "用简体中文回答。" "什么�
 
 流式模式边接收边输出普通文本。日志和错误写入标准错误，便于将标准输出重定向到文件。
 
+## 交互终端
+
+在交互终端运行 `uv run smooth-code` 或 `uv run smooth-code shell`。直接输入任务会在当前会话继续对话，首次输入时创建会话。
+
+| 命令 | 用途 |
+| --- | --- |
+| `/new`、`/sessions`、`/use ID` | 创建、列出和选择会话 |
+| `/resume [ID]` | 恢复未完成任务，可加 `--retry-tool CALL_ID` 或 `--skip-tool CALL_ID` |
+| `/permission [default\|plan\|trust]` | 查看或切换当前终端进程中新任务的权限 |
+| `/memory [user\|project]` | 查看长期记忆，默认显示项目级记忆 |
+| `/compact [ID]`、`/status [ID]` | 手动压缩已完成的会话，或查看最近状态和指标 |
+| `/help`、`/exit` | 显示帮助或退出 |
+
+任务执行期间按 Ctrl+C 会返回交互提示符。工具进度和权限确认显示在 stderr，模型正文继续流式输出到 stdout。
+
 ## Agent Loop
 
 ```powershell
@@ -28,7 +43,7 @@ uv run smooth-code agent "请用计算器计算 17 × 23。"
 uv run smooth-code agent --no-stream "计算 17 × 23。"
 ```
 
-`agent` 在一轮任务内保留对话上下文。模型决定使用哪些工具，Agent 按顺序执行同一批调用，并把结果交给模型继续回答。默认逐步流式显示模型正文，`--no-stream` 只显示最终回答。
+`agent` 在一轮任务内保留对话上下文。连续的计算和已声明并行安全的本地读取最多四路并发。写入、命令和 MCP 调用保持顺序，每项调用都经过现有权限检查。结果按模型原始调用顺序回填。默认逐步流式显示模型正文，`--no-stream` 只显示最终回答。
 
 `config.toml` 的 `[agent]` 默认为 8 次逻辑模型请求、180 秒整轮期限。期限覆盖模型请求、API 重试等待及工具处理。按 Ctrl+C 可中断任务，退出码为 130。
 
@@ -42,6 +57,8 @@ uv run smooth-code agent --session $id "检查工作区的项目结构。"
 uv run smooth-code agent --session $id "继续刚才的分析。"
 uv run smooth-code session list
 uv run smooth-code session show $id
+uv run smooth-code session status $id
+uv run smooth-code session compact $id
 uv run smooth-code session export $id --output conversation.jsonl
 uv run smooth-code session delete $id
 ```
@@ -49,6 +66,8 @@ uv run smooth-code session delete $id
 会话存放在工作区的 `data/sessions/`，由 Git 忽略。目录包含原始消息、每次 DeepSeek 请求正文、运行事件、进度和工具结果。`ReadToolOutput` 使用当前会话独立的输出目录，普通文件工具无法访问会话存储。`summary.json` 保存已提交的结构化摘要及原始历史覆盖范围。
 
 中断后运行 `uv run smooth-code session resume $id`。恢复会沿用已提交的工具结果。工具已开始写入或执行命令但结果未知时，先核查工作区，再用 `--retry-tool <调用ID>` 经权限检查重试，或用 `--skip-tool <调用ID>` 将结果标记为未知并继续。恢复继承该轮权限模式，可用 `--permission-mode` 覆盖。同一会话一次只允许一个进程操作。
+
+`session status` 可以在任务运行期间查看最近保存的状态与累计指标。统计区分 HTTP 尝试和 Agent 步数，也分开显示输入估算和服务端 Token 用量。配置 `[logging].level = "INFO"` 可在 stderr 观察指标事件。旧会话可能没有这些指标。手动压缩沿用自动压缩的保留规则，跳过触发阈值，并适用于已经结束当前任务的会话。
 
 ## 工作区工具
 
@@ -208,3 +227,5 @@ uv run pytest --live-deepseek tests/test_live_deepseek.py
 只验证 Agent 的工作区读取时，在同一命令末尾添加 `-k reads_workspace_file`。
 
 显式联调 MCP 服务时运行 `uv run pytest --live-mcp tests/test_live_mcp.py`。测试使用独立临时工作区和只读调用。缺少 GitHub 凭据时跳过其用例。
+
+运行包含 DeepSeek 和 MCP 的全量验收时使用 `uv run --locked pytest -q -rs --live-deepseek --live-mcp`。
