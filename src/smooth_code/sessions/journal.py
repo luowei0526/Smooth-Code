@@ -30,7 +30,7 @@ class Record(BaseModel):
     mcp_tools: dict[str, str] | None = None
 
 
-type RequestKind = Literal["request", "summary_request", "context_summary_request"]
+type RequestKind = Literal["request", "summary_request", "context_summary_request", "memory_update_request"]
 
 
 class Event(BaseModel):
@@ -193,6 +193,9 @@ class SessionJournal:
 
     def context_summary_attempt(self, body: bytes, attempt: int, estimate: TokenEstimate) -> None:
         self._record_request(body, attempt, kind="context_summary_request", estimate=estimate)
+
+    def memory_update_attempt(self, body: bytes, attempt: int, estimate: TokenEstimate | None = None) -> None:
+        self._record_request(body, attempt, kind="memory_update_request", estimate=estimate)
 
     def _record_request(
         self, body: bytes, attempt: int, *, kind: RequestKind, estimate: TokenEstimate | None,

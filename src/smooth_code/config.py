@@ -88,6 +88,13 @@ class ContextSettings(BaseModel):
     compress_threshold_tokens: PositiveInt = 350_000
 
 
+class MemorySettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True, strict=True)
+
+    enabled: bool = True
+    update_enabled: bool = True
+
+
 class PermissionSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
@@ -108,6 +115,7 @@ class Settings(BaseModel):
     llm: LLMSettings = Field(default_factory=LLMSettings)
     agent: AgentSettings = Field(default_factory=AgentSettings)
     context: ContextSettings = Field(default_factory=ContextSettings)
+    memory: MemorySettings = Field(default_factory=MemorySettings)
     logging: LogSettings = Field(default_factory=LogSettings)
     permissions: PermissionSettings = Field(default_factory=PermissionSettings)
     mcp: MCPSettings = Field(default_factory=MCPSettings)

@@ -11,7 +11,7 @@ import pytest
 from typer.testing import CliRunner
 
 from smooth_code import cli
-from smooth_code.config import AgentSettings, LLMSettings, Settings
+from smooth_code.config import AgentSettings, LLMSettings, MemorySettings, Settings
 from smooth_code.core.loop import AgentLoop
 from smooth_code.core.state import TurnState
 from smooth_code.llm.base import FunctionCall, FunctionDefinition, ToolCall, ToolDefinition, UserMessage
@@ -73,7 +73,7 @@ def test_default_cli_persists_retries_and_continues_session(manager, auth, monke
         pass
 
     monkeypatch.setattr(cli, "load_auth", lambda _: auth)
-    monkeypatch.setattr(cli, "load_settings", lambda _: Settings())
+    monkeypatch.setattr(cli, "load_settings", lambda _: Settings(memory=MemorySettings(enabled=False)))
     monkeypatch.setattr(cli, "AsyncDeepSeekClient", lambda auth, settings, **kwargs: AsyncDeepSeekClient(
         auth, settings, transport=httpx.MockTransport(respond), sleep=no_wait, **kwargs,
     ))

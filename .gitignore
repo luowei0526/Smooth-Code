@@ -2,6 +2,7 @@ Smooth Code 设计实现方案.md
 deepseek_v4_tokenizer/
 /auth.json
 /data/sessions/
+/data/project_memory/
 .venv/
 __pycache__/
 .pytest_cache/

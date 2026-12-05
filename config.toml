@@ -14,6 +14,10 @@ turn_timeout_seconds = 180.0
 [context]
 compress_threshold_tokens = 350000
 
+[memory]
+enabled = true
+update_enabled = true
+
 [permissions]
 mode = "default"
 

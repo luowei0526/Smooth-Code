@@ -14,7 +14,7 @@ from mcp.types import CallToolResult, TextContent, Tool as RemoteTool
 from typer.testing import CliRunner
 
 from smooth_code import cli
-from smooth_code.config import AgentSettings, LLMSettings, MCPSettings, Settings
+from smooth_code.config import AgentSettings, LLMSettings, MCPSettings, MemorySettings, Settings
 from smooth_code.core.loop import AgentLoop
 from smooth_code.core.state import TurnState
 from smooth_code.llm.base import FunctionCall, ToolCall
@@ -135,7 +135,7 @@ def test_cli_progressive_loading_blocks_same_batch_and_records_actual_requests(w
         return completion(content="已完成")
 
     monkeypatch.setattr(cli, "load_auth", lambda _: auth)
-    monkeypatch.setattr(cli, "load_settings", lambda _: Settings())
+    monkeypatch.setattr(cli, "load_settings", lambda _: Settings(memory=MemorySettings(enabled=False)))
     monkeypatch.setattr(cli, "MCPManager", lambda *args, **kwargs: MCPManager(*args, **kwargs, make_spec=spec, connect=connect))
     monkeypatch.setattr(cli, "AsyncDeepSeekClient", lambda auth, settings, **kwargs: AsyncDeepSeekClient(
         auth, settings, transport=httpx.MockTransport(answer), **kwargs,

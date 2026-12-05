@@ -11,23 +11,27 @@ from rich.text import Text
 
 from smooth_code.config import load_auth, load_settings
 from smooth_code.core.loop import AgentLoop
-from smooth_code.core.state import TurnState
+from smooth_code.core.state import TurnState, TurnStatus
 from smooth_code.llm.base import CompletionRequest, ContentDelta, Message, SystemMessage, UserMessage
 from smooth_code.llm.deepseek import AsyncDeepSeekClient, DeepSeekClient
 from smooth_code.llm.tokens import TokenCounter
 from smooth_code.mcp.manager import MCPManager
 from smooth_code.mcp.secrets import configured_secrets
+from smooth_code.memory.manager import MemoryManager
+from smooth_code.memory.store import Scope
 from smooth_code.security.confirmation import TerminalConfirmation, terminal_text
 from smooth_code.security.models import PermissionMode
 from smooth_code.sessions.manager import SessionManager
 from smooth_code.tools.builtin import create_tool_registry
 from smooth_code.tools.output_manager import ToolOutputManager
-from smooth_code.utils.exceptions import SessionError, SmoothCodeError
+from smooth_code.utils.exceptions import MemoryStoreError, SessionError, SmoothCodeError
 from smooth_code.utils.logger import configure_logging
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_enable=False, add_completion=False)
 sessions = typer.Typer(no_args_is_help=True, help="管理当前工作区的会话。")
+memory_commands = typer.Typer(no_args_is_help=True, help="查看和清理长期记忆。")
 app.add_typer(sessions, name="session")
+app.add_typer(memory_commands, name="memory")
 
 WorkspaceOption = Annotated[Path | None, typer.Option(help="工具工作区，默认为当前目录。")]
 ModeOption = Annotated[PermissionMode | None, typer.Option(help="覆盖权限模式。")]
@@ -137,6 +141,13 @@ def _agent(
         last_step = step
         line_open = not text.endswith("\n")
 
+    def finish_line() -> None:
+        nonlocal line_open
+        if line_open:
+            stdout.print()
+            line_open = False
+
+    state = TurnState()
     try:
         project_root = Path.cwd()
         settings = load_settings(project_root)
@@ -160,7 +171,10 @@ def _agent(
                 mode = journal.permission_mode
             if mode is None:
                 mode = settings.permissions.mode
-            state = TurnState(messages=[system_message] if system_message is not None and journal is None else [])
+            if system_message is not None and journal is None:
+                state.messages.append(system_message)
+            memory = (MemoryManager(workspace, secrets=(secret, *mcp_secrets))
+                      if settings.memory.enabled and journal is not None else None)
             output_directory = (journal.output_directory if journal else
                                 Path(lifetime.enter_context(TemporaryDirectory(prefix="smooth-code-outputs-"))))
             registry = create_tool_registry(
@@ -188,31 +202,31 @@ def _agent(
                     client = await stack.enter_async_context(AsyncDeepSeekClient(
                         auth, settings.llm, **options(journal.request_attempt if journal else None),
                     ))
-                    summary_settings = settings.llm.model_copy(update={"max_retries": 0})
+                    auxiliary_settings = settings.llm.model_copy(update={"max_retries": 0})
 
-                    def summary_handler(purpose, record):
-                        summary_client = None
+                    def auxiliary_completion(purpose, record):
+                        auxiliary_client = None
 
-                        async def summarize(request: CompletionRequest):
-                            nonlocal summary_client
-                            if summary_client is None:
-                                summary_client = await stack.enter_async_context(AsyncDeepSeekClient(
-                                    auth, summary_settings, purpose=purpose, **options(record),
+                        async def complete(request: CompletionRequest):
+                            nonlocal auxiliary_client
+                            if auxiliary_client is None:
+                                auxiliary_client = await stack.enter_async_context(AsyncDeepSeekClient(
+                                    auth, auxiliary_settings, purpose=purpose, **options(record),
                                 ))
-                            return await summary_client.complete(request)
+                            return await auxiliary_client.complete(request)
 
-                        return summarize
+                        return complete
 
                     outputs = ToolOutputManager(
                         output_directory, cache_directory=journal.directory if journal else None,
-                        summarize=summary_handler("tool_output_summary", journal.summary_attempt if journal else None),
+                        summarize=auxiliary_completion("tool_output_summary", journal.summary_attempt if journal else None),
                         secrets=(secret, *mcp_secrets), context_window=client.context_window,
                         max_output_tokens=settings.llm.max_output_tokens,
                     )
                     loop = AgentLoop(
                         client, settings.agent, registry, mcp=mcp, output_manager=outputs,
-                        context_settings=settings.context,
-                        summarize_context=summary_handler(
+                        context_settings=settings.context, memory=memory,
+                        summarize_context=auxiliary_completion(
                             "context_summary", journal.context_summary_attempt if journal else None,
                         ),
                     )
@@ -222,30 +236,71 @@ def _agent(
                     )
                     if not stream and final.message.content:
                         emit(state.steps, final.message.content)
+                    finish_line()
+                    if (memory is not None and journal is not None and settings.memory.update_enabled
+                            and mode is not PermissionMode.PLAN):
+                        output_limit = min(1024, settings.llm.max_output_tokens or 1024)
+                        if client.context_window is not None:
+                            output_limit = min(output_limit, max(1, client.context_window // 8))
+                        await memory.update(
+                            journal, complete=auxiliary_completion("memory_update", journal.memory_update_attempt),
+                            measure=lambda request, stream: client.measure(request, stream=stream),
+                            max_output_tokens=output_limit,
+                        )
 
             asyncio.run(run())
     except KeyboardInterrupt:
+        if state.status is TurnStatus.SUCCEEDED:
+            return
         stderr.print("已中断。")
         raise typer.Exit(130) from None
     except SmoothCodeError as error:
         stderr.print(Text(terminal_text(str(error), multiline=True)))
         raise typer.Exit(1) from None
     finally:
-        if line_open:
-            stdout.print()
+        finish_line()
+
+
+MemoryScopeOption = Annotated[Scope, typer.Option("--scope", help="记忆范围。可选 user 或 project。")]
+
+
+@memory_commands.command("show")
+def show_memory(scope: MemoryScopeOption, workspace: WorkspaceOption = None) -> None:
+    """查看指定范围的长期记忆。"""
+    with _cli_errors():
+        memory = MemoryManager(workspace or Path.cwd(), secrets=configured_secrets())
+        for entry in memory.show(scope):
+            source = f"{entry.source.session_id}/{entry.source.message_id}"
+            typer.echo(terminal_text(f"{entry.id}\t{entry.category}\t{entry.text}\t{source}", multiline=True))
+
+
+@memory_commands.command("clear")
+def clear_memory(
+    scope: MemoryScopeOption, workspace: WorkspaceOption = None,
+    identifier: Annotated[str | None, typer.Option("--id", help="仅删除指定记忆。")] = None,
+    yes: Annotated[bool, typer.Option("--yes", help="确认清理。")] = False,
+) -> None:
+    """清理指定范围的长期记忆。"""
+    with _cli_errors():
+        memory = MemoryManager(workspace or Path.cwd())
+        target = f"{scope.value} 记忆 {identifier}" if identifier else f"全部 {scope.value} 记忆"
+        if not yes and not typer.confirm(f"删除{target}？", default=False, err=True):
+            return
+        if not memory.clear(scope, identifier):
+            raise MemoryStoreError("指定记忆不存在。")
 
 
 @sessions.command("new")
 def new_session(workspace: WorkspaceOption = None) -> None:
     """创建一个空会话并输出 ID。"""
-    with _session_cli_errors():
+    with _cli_errors():
         typer.echo(SessionManager(workspace or Path.cwd()).create())
 
 
 @sessions.command("list")
 def list_sessions(workspace: WorkspaceOption = None) -> None:
     """列出工作区内的会话。"""
-    with _session_cli_errors():
+    with _cli_errors():
         for entry in SessionManager(workspace or Path.cwd()).list():
             typer.echo(f'{entry["id"]}\t{entry["status"]}\t{entry["created_at"]}')
 
@@ -253,7 +308,7 @@ def list_sessions(workspace: WorkspaceOption = None) -> None:
 @sessions.command("show")
 def show_session(identifier: str, workspace: WorkspaceOption = None) -> None:
     """显示会话的原始消息记录。"""
-    with _session_cli_errors(), SessionManager(workspace or Path.cwd()).open(identifier) as journal:
+    with _cli_errors(), SessionManager(workspace or Path.cwd()).open(identifier) as journal:
         for row in journal.records:
             typer.echo(terminal_text(row.model_dump_json(exclude_none=True)))
 
@@ -263,7 +318,7 @@ def export_session(
     identifier: str, output: Annotated[Path, typer.Option(help="UTF-8 JSONL 导出文件。")], workspace: WorkspaceOption = None,
 ) -> None:
     """将会话历史导出到新文件。"""
-    with _session_cli_errors():
+    with _cli_errors():
         SessionManager(workspace or Path.cwd()).export(identifier, output)
 
 
@@ -273,7 +328,7 @@ def delete_session(
     yes: Annotated[bool, typer.Option("--yes", help="确认永久删除指定会话。")] = False,
 ) -> None:
     """删除指定会话及其请求与工具输出。"""
-    with _session_cli_errors():
+    with _cli_errors():
         manager = SessionManager(workspace or Path.cwd())
         if not yes:
             with manager.open(identifier):
@@ -284,10 +339,10 @@ def delete_session(
 
 
 @contextmanager
-def _session_cli_errors():
+def _cli_errors():
     try:
         yield
-    except SessionError as error:
+    except SmoothCodeError as error:
         typer.echo(terminal_text(str(error), multiline=True), err=True)
         raise typer.Exit(1) from None
 

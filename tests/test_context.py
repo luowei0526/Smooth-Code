@@ -8,7 +8,7 @@ from tokenizers import Tokenizer, models
 from typer.testing import CliRunner
 
 from smooth_code import cli
-from smooth_code.config import ContextSettings, LLMSettings, Settings
+from smooth_code.config import ContextSettings, LLMSettings, MemorySettings, Settings
 from smooth_code.llm.base import (
     AssistantMessage, CompletionRequest, CompletionResponse, FunctionCall, FunctionDefinition, SystemMessage,
     ToolCall, ToolDefinition, ToolMessage, UserMessage,
@@ -74,7 +74,8 @@ def _seed(manager, identifier, auth, *, count=6):
 def _cli(monkeypatch, workspace, auth, provider, *, window=100_000, threshold=18_000):
     monkeypatch.chdir(workspace)
     settings = Settings(llm=LLMSettings(context_window=window, max_output_tokens=512, max_retries=0),
-                        context=ContextSettings(compress_threshold_tokens=threshold))
+                        context=ContextSettings(compress_threshold_tokens=threshold),
+                        memory=MemorySettings(enabled=False))
     monkeypatch.setattr(cli, "load_auth", lambda _: auth)
     monkeypatch.setattr(cli, "load_settings", lambda _: settings)
     client = cli.AsyncDeepSeekClient

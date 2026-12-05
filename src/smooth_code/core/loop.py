@@ -23,6 +23,7 @@ from smooth_code.llm.base import (
     UserMessage,
 )
 from smooth_code.llm.tokens import RequestMeasure, TokenCounter, encode_payload
+from smooth_code.memory.manager import MemoryManager
 from smooth_code.security.models import Operation, PermissionMode
 from smooth_code.sessions.journal import SessionJournal
 from smooth_code.tools.base import Tool
@@ -39,6 +40,7 @@ class AgentLoop:
         self, client: AsyncLLMClient, settings: AgentSettings, tools: ToolRegistry | Iterable[Tool], *,
         mcp: MCPManager | None = None, output_manager: ToolOutputManager | None = None,
         context_settings: ContextSettings | None = None, summarize_context: Complete | None = None,
+        memory: MemoryManager | None = None,
     ) -> None:
         self._client = client
         self._settings = settings
@@ -47,6 +49,7 @@ class AgentLoop:
         self._output_manager = output_manager
         self._context_settings = context_settings or ContextSettings()
         self._summarize_context = summarize_context or client.complete
+        self._memory = memory
 
     async def run_turn(
         self,
@@ -119,10 +122,21 @@ class AgentLoop:
                     archive = context.archive_tool()
                     self._tools.register(archive)
                     stack.callback(self._tools.unregister, archive.name)
+                with_recall = None
+                if self._memory is not None and journal is not None:
+                    search = self._memory.search_tool()
+                    self._tools.register(search)
+                    stack.callback(self._tools.unregister, search.name)
+                    recalled = self._memory.recall()
+
+                    def with_recall(request: CompletionRequest) -> CompletionRequest:
+                        return MemoryManager.with_recall(request, recalled, measure, stream=stream)
+
                 async with timeout:
                     if journal is not None and prompt is None:
                         await self._recover(journal, state, retry_tool, skip_tool, check_deadline)
-                    final = await self._run(state, stream, on_text, check_deadline, journal, outputs, context, deadline)
+                    final = await self._run(state, stream, on_text, check_deadline, journal, outputs,
+                                            context, deadline, with_recall)
         except (TimeoutError, TurnTimeoutError) as error:
             if not timeout.expired() and not isinstance(error, TurnTimeoutError):
                 state.status = TurnStatus.FAILED
@@ -155,6 +169,7 @@ class AgentLoop:
         outputs: ToolOutputManager,
         context: ContextManager,
         deadline: float,
+        with_recall: Callable[[CompletionRequest], CompletionRequest] | None,
     ) -> CompletionResponse:
         used_ids: set[str] = set()
         for message in state.messages:
@@ -175,7 +190,8 @@ class AgentLoop:
             def build(history: list[Message]) -> CompletionRequest:
                 if self._mcp is not None:
                     history = self._mcp.request_messages(history)
-                return CompletionRequest(messages=history, tools=definitions)
+                request = CompletionRequest(messages=history, tools=definitions)
+                return with_recall(request) if with_recall is not None else request
 
             request = await context.prepare(messages, build=build, stream=stream)
             check_deadline()

@@ -116,6 +116,23 @@ uv run smooth-code agent --permission-mode plan '审阅项目结构并给出修�
 
 摘要生成失败时，剩余输入预算充足的会话会沿用已提交的摘要和待压缩历史。输入超出预算或摘要失败且模型窗口未知时，可以调整模型或配置后使用 `session resume` 继续。受保护的最近对话和工具事务会作为整体保留。
 
+## 长期记忆
+
+已保存会话的 Agent 轮次成功后，Smooth Code 会在输出最终回答后另外发起一次 DeepSeek 请求，提取和更新可复用信息。分析时限为 10 秒，失败后仍保留已完成的任务结果。用户级只提取用户明确表达且长期适用的偏好与纠正，项目级保存当前工作区的技术知识、约束和参考信息。
+
+用户级 `memory.md` 在 Windows 位于 `%LOCALAPPDATA%/SmoothCode/data/`，其他平台位于 `$XDG_CONFIG_HOME/SmoothCode/data/`，未设置时使用 `~/.config/SmoothCode/data/`。项目级文件位于工作区的 `data/project_memory/memory.md`，默认由 Git 忽略。新任务自动召回用户级记忆，Agent 可用 `SearchMemory` 按需查询当前项目的记忆。
+
+在 `config.toml` 中设置 `[memory].update_enabled = false` 可以保留召回并关闭自动更新，设置 `[memory].enabled = false` 可以关闭两项功能。Plan 模式仅召回，`--no-session` 隔离长期记忆的读取与写入。
+
+```powershell
+uv run smooth-code memory show --scope user
+uv run smooth-code memory show --scope project --workspace .
+uv run smooth-code memory clear --scope project --id <memory-id>
+uv run smooth-code memory clear --scope user
+```
+
+清理默认需要确认，脚本可显式传入 `--yes`。记忆条目保留来源会话和消息 ID。清理只影响记忆库，原始会话记录及其已保存的请求快照继续保留。
+
 ## MCP 渐进式加载
 
 `agent` 和 `session resume` 启动时并行连接 Context7、GitHub、Serena、Fetch 和 Git。单个服务缺少凭据、超时或连接失败时，Agent 会在 stderr 报告该服务的状态，并继续使用可用服务和内置工具。`--no-mcp` 关闭本次连接，`config.toml` 的 `[mcp]` 可关闭默认连接或调整启动及调用时限。

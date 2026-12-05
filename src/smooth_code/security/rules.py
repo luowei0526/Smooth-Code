@@ -4,14 +4,18 @@ from contextlib import closing
 from pathlib import Path
 
 
-def user_rules_directory() -> Path:
+def user_config_directory() -> Path:
     if os.name == "nt":
         base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
     else:
         base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     if not base.is_absolute():
         base = Path.home() / ("AppData/Local" if os.name == "nt" else ".config")
-    return base / "SmoothCode" / "permissions"
+    return base / "SmoothCode"
+
+
+def user_rules_directory() -> Path:
+    return user_config_directory() / "permissions"
 
 
 class RuleStore:

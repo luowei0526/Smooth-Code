@@ -34,3 +34,7 @@ class TurnTimeoutError(AgentError):
 
 class SessionError(SmoothCodeError):
     pass
+
+
+class MemoryStoreError(SmoothCodeError):
+    pass

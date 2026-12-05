@@ -4,6 +4,7 @@ import stat
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path, PureWindowsPath
 
+from smooth_code.security.rules import user_config_directory
 from smooth_code.tools.base import ToolInputError
 from smooth_code.utils.exceptions import AgentError
 
@@ -19,6 +20,12 @@ class Workspace:
         if not self.root.is_dir():
             raise AgentError("工作区必须是目录。")
         self._protected = tuple(location for path in protected for location in (path.absolute(), path.resolve()))
+        memory_home = user_config_directory() / "data"
+        self._protected += (memory_home.absolute(),)
+        try:
+            self._protected += (memory_home.resolve(),)
+        except (OSError, RuntimeError):
+            pass
         self._session_output = session_output
 
     def path(self, value: str) -> Path:
@@ -70,6 +77,8 @@ class Workspace:
         if any(path.is_relative_to(protected) for protected in self._protected):
             raise ToolInputError("excluded_path")
         parts = tuple(part.casefold() for part in path.parts)
+        if any(pair == ("data", "project_memory") for pair in zip(parts, parts[1:])):
+            raise ToolInputError("excluded_path")
         if not self._session_output and any(pair == ("data", "sessions") for pair in zip(parts, parts[1:])):
             raise ToolInputError("excluded_path")
 
