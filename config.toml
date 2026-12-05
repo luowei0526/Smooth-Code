@@ -7,5 +7,9 @@ max_retries = 2
 retry_base_delay = 1.0
 retry_max_delay = 30.0
 
+[agent]
+max_steps = 8
+turn_timeout_seconds = 180.0
+
 [logging]
 level = "WARNING"

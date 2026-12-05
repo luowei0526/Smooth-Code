@@ -1,5 +1,5 @@
 import json
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from typing import Annotated, Literal, Protocol
 
 from pydantic import BaseModel, Field, JsonValue, PositiveInt
@@ -120,3 +120,13 @@ class LLMClient(Protocol):
     def complete(self, request: CompletionRequest) -> CompletionResponse: ...
 
     def stream(self, request: CompletionRequest) -> StreamingCompletion: ...
+
+
+class AsyncStreamingCompletion(AsyncIterator[StreamEvent], Protocol):
+    async def aclose(self) -> None: ...
+
+
+class AsyncLLMClient(Protocol):
+    async def complete(self, request: CompletionRequest) -> CompletionResponse: ...
+
+    def stream(self, request: CompletionRequest) -> AsyncStreamingCompletion: ...

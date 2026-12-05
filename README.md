@@ -1,6 +1,6 @@
 # Smooth Code
 
-Smooth Code 是一个使用 DeepSeek API 的终端客户端。当前支持单轮对话、流式输出和供 Python 调用方使用的工具调用协议。
+Smooth Code 是一个使用 DeepSeek API 的终端客户端，支持单次对话、流式输出和可调用计算器的 Agent Loop。
 
 ## 安装与运行
 
@@ -21,6 +21,17 @@ uv run smooth-code chat --no-stream --system "用简体中文回答。" "什么�
 
 流式模式边接收边输出普通文本。日志和错误写入标准错误，便于将标准输出重定向到文件。
 
+## Agent Loop
+
+```powershell
+uv run smooth-code agent "请用计算器计算 17 × 23。"
+uv run smooth-code agent --no-stream "计算 17 × 23。"
+```
+
+`agent` 在一轮任务内保留对话上下文。模型决定是否使用计算器，Agent 按顺序执行同一批工具调用，并把结果交给模型继续回答。计算器支持加、减、乘、除，使用双精度浮点数。默认逐步流式显示模型正文，`--no-stream` 只显示最终回答。
+
+`config.toml` 的 `[agent]` 默认为 8 次逻辑模型请求、180 秒整轮期限。期限覆盖模型请求、API 重试等待及工具处理。按 Ctrl+C 可中断任务，退出码为 130。
+
 ## 可选镜像
 
 如果默认 PyPI 下载较慢，可以临时设置 `UV_DEFAULT_INDEX`。uv 会根据镜像重新解析并更新本地锁文件。共享的 `uv.lock` 使用默认 PyPI，提交前请恢复默认源并重新锁定。
@@ -37,7 +48,9 @@ Remove-Item Env:UV_DEFAULT_INDEX
 
 `smooth_code.llm.base` 定义请求、响应、四种消息、工具 Schema 和工具调用。调用方可通过 `DeepSeekClient.complete(request)` 获取完整响应，或遍历 `DeepSeekClient.stream(request)` 获取 `ContentDelta` 和最后的 `CompletionResponse`。提前结束遍历时请关闭迭代器，例如用 `contextlib.closing`。
 
-使用 `tool_call.function.parse_arguments()` 将参数解析成 JSON 对象。后续请求可以保留返回的 `AssistantMessage`，并用带相同 `tool_call_id` 的 `ToolMessage` 回传结果。工具调度与执行将在后续阶段实现。
+使用 `tool_call.function.parse_arguments()` 将参数解析成 JSON 对象。后续请求可以保留返回的 `AssistantMessage`，并用带相同 `tool_call_id` 的 `ToolMessage` 回传结果。
+
+使用 `AsyncDeepSeekClient` 配合 `AgentLoop.run_turn(prompt, state=TurnState())` 运行 Agent。`TurnState` 记录消息、模型步数和结束状态。流式回调 `on_text(step, text)` 接收正文片段和当前模型步数。需要继续已有上下文时，可以用完整的消息历史初始化一个新的 `TurnState`。
 
 ## 测试
 
@@ -50,3 +63,5 @@ uv run pytest
 ```powershell
 uv run pytest --live-deepseek tests/test_live_deepseek.py
 ```
+
+只验证 Agent 计算器闭环时，在同一命令末尾添加 `-k agent_calculator`。

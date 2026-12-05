@@ -1,0 +1,308 @@
+import asyncio
+import json
+
+import httpx
+import pytest
+from typer.testing import CliRunner
+
+from smooth_code import cli
+from smooth_code.config import AgentSettings, LLMSettings, Settings
+from smooth_code.core.loop import AgentLoop
+from smooth_code.core.state import TurnState, TurnStatus
+from smooth_code.llm.base import AssistantMessage, SystemMessage, ToolMessage, UserMessage
+from smooth_code.llm.deepseek import AsyncDeepSeekClient
+from smooth_code.tools.base import Tool
+from smooth_code.tools.calculator import CALCULATOR
+from smooth_code.utils.exceptions import ProtocolError, StepLimitError, TurnTimeoutError
+
+
+def calculator_call(call_id, *, operation="multiply", a=17, b=23):
+    return {
+        "id": call_id,
+        "type": "function",
+        "function": {"name": "calculator", "arguments": json.dumps(dict(operation=operation, a=a, b=b))},
+    }
+
+
+def answer(http_request, message, finish_reason):
+    payload = json.loads(http_request.content)
+    envelope = {"id": "response", "model": "deepseek-flash"}
+    if not payload["stream"]:
+        choice = {"index": 0, "message": message | {"role": "assistant"}, "finish_reason": finish_reason}
+        return httpx.Response(200, json=envelope | {"choices": [choice]})
+
+    tools = message.get("tool_calls", [])
+    chunk = message | {"tool_calls": [tool | {"index": index} for index, tool in enumerate(tools)]}
+    data_chunk = envelope | {"choices": [{"index": 0, "delta": chunk}]}
+    end_chunk = envelope | {"choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}]}
+    body = f": keep-alive\n\ndata: {json.dumps(data_chunk)}\n\ndata: {json.dumps(end_chunk)}\n\ndata: [DONE]\n\n"
+    return httpx.Response(200, content=body.encode())
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_calculator_batches_and_reasoning_round_trip(auth, stream):
+    payloads = []
+    replies = iter([
+        ({"content": "先计算", "reasoning_content": "保留推理", "tool_calls": [
+            calculator_call("product"), calculator_call("difference", operation="subtract", a=50, b=8),
+        ]}, "tool_calls"),
+        ({"tool_calls": [calculator_call("sum", operation="add", a=391, b=42)]}, "tool_calls"),
+        ({"content": "结果是 433。"}, "stop"),
+    ])
+
+    def respond(request):
+        payloads.append(json.loads(request.content))
+        return answer(request, *next(replies))
+
+    events = []
+    state = TurnState(messages=[SystemMessage(content="用中文回答。")])
+
+    async def run():
+        async with AsyncDeepSeekClient(auth, LLMSettings(), transport=httpx.MockTransport(respond)) as client:
+            agent = AgentLoop(client, AgentSettings(), [CALCULATOR])
+            return await agent.run_turn("计算 17 × 23 加上 50 − 8。", state=state, stream=stream,
+                                        on_text=lambda step, text: events.append((step, text)))
+
+    response = asyncio.run(run())
+    assert state.status is TurnStatus.SUCCEEDED
+    assert state.steps == 3
+    assert response.message.content == "结果是 433。"
+    assert events == ([(1, "先计算"), (3, "结果是 433。")] if stream else [])
+    assert payloads[0]["tools"][0]["function"]["name"] == "calculator"
+    assert "tool_choice" not in payloads[0]
+    assert payloads[1]["messages"][2]["reasoning_content"] == "保留推理"
+    assert payloads[2]["messages"][2]["tool_calls"][0]["id"] == "product"
+    results = [message for message in payloads[2]["messages"] if message["role"] == "tool"]
+    assert [(item["tool_call_id"], json.loads(item["content"])) for item in results] == [
+        ("product", {"ok": True, "result": 391}), ("difference", {"ok": True, "result": 42}),
+        ("sum", {"ok": True, "result": 433}),
+    ]
+
+
+def test_tool_errors_are_returned_to_model_in_call_order(auth):
+    calls = [
+        {"id": "unknown", "function": {"name": "other", "arguments": "{}"}},
+        {"id": "json", "function": {"name": "calculator", "arguments": "[17, 23]"}},
+        calculator_call("boolean", a=True),
+        calculator_call("string", a="17"),
+        calculator_call("zero", operation="divide", a=1, b=0),
+        calculator_call("overflow", a=1e308, b=1e308),
+    ]
+
+    def respond(request):
+        if len(json.loads(request.content)["messages"]) == 1:
+            return answer(request, {"tool_calls": calls}, "tool_calls")
+        return answer(request, {"content": "参数需要更正。"}, "stop")
+
+    state = TurnState()
+
+    async def run():
+        async with AsyncDeepSeekClient(auth, LLMSettings(), transport=httpx.MockTransport(respond)) as client:
+            return await AgentLoop(client, AgentSettings(), [CALCULATOR]).run_turn("计算", state=state, stream=False)
+
+    assert asyncio.run(run()).message.content == "参数需要更正。"
+    results = [message for message in state.messages if isinstance(message, ToolMessage)]
+    assert [(msg.tool_call_id, json.loads(msg.content)) for msg in results] == [
+        ("unknown", {"ok": False, "error": "unknown_tool"}),
+        ("json", {"ok": False, "error": "invalid_arguments"}),
+        ("boolean", {"ok": False, "error": "invalid_arguments"}),
+        ("string", {"ok": False, "error": "invalid_arguments"}),
+        ("zero", {"ok": False, "error": "division_by_zero"}),
+        ("overflow", {"ok": False, "error": "numeric_overflow"}),
+    ]
+
+
+@pytest.mark.parametrize(("case", "error", "status"), [
+    ("limit", StepLimitError, TurnStatus.STEP_LIMIT),
+    ("duplicate_batch", ProtocolError, TurnStatus.FAILED),
+    ("duplicate_history", ProtocolError, TurnStatus.FAILED),
+    ("missing_calls", ProtocolError, TurnStatus.FAILED),
+])
+def test_invalid_batches_stop_before_running_tools(auth, case, error, status):
+    history = []
+    calls = [calculator_call("id")]
+    if case == "duplicate_batch":
+        calls.append(calculator_call("id"))
+    elif case == "duplicate_history":
+        history = [UserMessage(content="上次的问题"), AssistantMessage(tool_calls=calls),
+                   ToolMessage(tool_call_id="id", content="{}"), AssistantMessage(content="完成")]
+    elif case == "missing_calls":
+        calls.clear()
+    state = TurnState(messages=history.copy())
+
+    async def must_not_run(_arguments):
+        pytest.fail("An invalid or unreturnable batch must not execute tools.")
+
+    def respond(request):
+        return answer(request, {"tool_calls": calls}, "tool_calls")
+
+    async def run():
+        async with AsyncDeepSeekClient(auth, LLMSettings(), transport=httpx.MockTransport(respond)) as client:
+            settings = AgentSettings(max_steps=1 if case == "limit" else 2)
+            agent = AgentLoop(client, settings, [Tool(CALCULATOR.definition, must_not_run)])
+            with pytest.raises(error):
+                await agent.run_turn("计算", state=state, stream=False)
+
+    asyncio.run(run())
+    assert state.status is status
+    assert state.steps == 1
+    assert state.messages == [*history, UserMessage(content="计算")]
+
+
+class HangingStream(httpx.AsyncByteStream):
+    def __init__(self, entered):
+        self.entered = entered
+        self.closed = False
+
+    async def __aiter__(self):
+        yield (b'data: {"id":"x","model":"deepseek-flash","choices":[{"index":0,'
+               b'"delta":{"content":"partial"}}]}\n\n')
+        self.entered.set()
+        await asyncio.Future()
+
+    async def aclose(self):
+        self.closed = True
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_timeout_or_cancellation_closes_open_response(auth, cancel):
+    async def run():
+        entered = asyncio.Event()
+        response_stream = HangingStream(entered)
+        emitted = []
+        state = TurnState()
+
+        def respond(_request):
+            return httpx.Response(200, stream=response_stream)
+
+        async with AsyncDeepSeekClient(auth, LLMSettings(), transport=httpx.MockTransport(respond)) as client:
+            settings = AgentSettings(turn_timeout_seconds=10.0 if cancel else 0.1)
+            agent = AgentLoop(client, settings, [CALCULATOR])
+            task = asyncio.create_task(agent.run_turn("hello", state=state, on_text=lambda _, text: emitted.append(text)))
+            if cancel:
+                await asyncio.wait_for(entered.wait(), 1)
+                task.cancel()
+            with pytest.raises(asyncio.CancelledError if cancel else TurnTimeoutError):
+                await task
+            assert response_stream.closed
+        assert emitted == ["partial"]
+        assert state.status is (TurnStatus.CANCELLED if cancel else TurnStatus.TIMED_OUT)
+        assert state.messages == [UserMessage(content="hello")]
+
+    asyncio.run(run())
+
+
+def test_backoff_respects_turn_deadline(auth):
+    requests = []
+    delays = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(429, headers={"Retry-After": "9"})
+
+    async def sleep(delay):
+        delays.append(delay)
+        await asyncio.sleep(delay)
+
+    async def run():
+        transport = httpx.MockTransport(respond)
+        async with AsyncDeepSeekClient(auth, LLMSettings(), transport=transport, sleep=sleep) as client:
+            state = TurnState()
+            agent = AgentLoop(client, AgentSettings(turn_timeout_seconds=0.1), [CALCULATOR])
+            with pytest.raises(TurnTimeoutError):
+                await agent.run_turn("hello", state=state, stream=False)
+            assert state.steps == 1
+            assert state.status is TurnStatus.TIMED_OUT
+
+    asyncio.run(run())
+    assert len(requests) == 1
+    assert delays == [9]
+
+
+def test_successful_http_retry_counts_as_one_model_step(auth):
+    replies = iter([429, 200])
+    delays = []
+
+    def respond(request):
+        if next(replies) == 429:
+            return httpx.Response(429)
+        return answer(request, {"content": "重试成功。"}, "stop")
+
+    async def sleep(delay):
+        delays.append(delay)
+
+    async def run():
+        transport = httpx.MockTransport(respond)
+        async with AsyncDeepSeekClient(auth, LLMSettings(), transport=transport, sleep=sleep) as client:
+            state = TurnState()
+            agent = AgentLoop(client, AgentSettings(max_steps=1), [CALCULATOR])
+            result = await agent.run_turn("hello", state=state)
+            assert state.steps == 1
+            assert state.status is TurnStatus.SUCCEEDED
+            assert result.message.content == "重试成功。"
+
+    asyncio.run(run())
+    assert delays == [1]
+
+
+def test_timeout_during_tool_batch_leaves_no_partial_tool_history(auth):
+    completed = []
+
+    async def execute(arguments):
+        if not completed:
+            completed.append(await CALCULATOR.run(arguments))
+            return completed[0]
+        try:
+            await asyncio.Future()
+        finally:
+            completed.append("closed")
+
+    def respond(request):
+        return answer(request, {"tool_calls": [calculator_call("first"), calculator_call("second")]}, "tool_calls")
+
+    state = TurnState()
+
+    async def run():
+        async with AsyncDeepSeekClient(auth, LLMSettings(), transport=httpx.MockTransport(respond)) as client:
+            agent = AgentLoop(client, AgentSettings(turn_timeout_seconds=0.1), [Tool(CALCULATOR.definition, execute)])
+            with pytest.raises(TurnTimeoutError):
+                await agent.run_turn("计算", state=state, stream=False)
+
+    asyncio.run(run())
+    assert completed == [391, "closed"]
+    assert state.status is TurnStatus.TIMED_OUT
+    assert state.messages == [UserMessage(content="计算")]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_cli_agent_displays_text_without_tool_payload(monkeypatch, auth, stream):
+    replies = iter([
+        ({"content": "正在计算", "reasoning_content": "keep private", "tool_calls": [calculator_call("private_id")]},
+         "tool_calls"),
+        ({"content": "391"}, "stop"),
+    ])
+
+    def respond(request):
+        assert json.loads(request.content)["messages"][0] == {"role": "system", "content": "中文"}
+        return answer(request, *next(replies))
+
+    monkeypatch.setattr(cli, "load_auth", lambda _root: auth)
+    monkeypatch.setattr(cli, "load_settings", lambda _root: Settings())
+    monkeypatch.setattr(cli, "AsyncDeepSeekClient", lambda auth, settings: AsyncDeepSeekClient(
+        auth, settings, transport=httpx.MockTransport(respond)
+    ))
+    options = [] if stream else ["--no-stream"]
+    result = CliRunner().invoke(cli.app, ["agent", "compute", "--system", "中文", *options])
+    assert result.exit_code == 0, result.exception
+    assert result.stdout == ("正在计算\n391\n" if stream else "391\n")
+    assert result.stderr == ""
+
+
+def test_cli_agent_ctrl_c(monkeypatch):
+    def interrupt(_root):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "load_auth", interrupt)
+    result = CliRunner().invoke(cli.app, ["agent", "hello"])
+    assert result.exit_code == 130
+    assert "已中断" in result.stderr

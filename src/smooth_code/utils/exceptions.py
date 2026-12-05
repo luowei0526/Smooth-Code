@@ -18,3 +18,15 @@ class APIError(SmoothCodeError):
 
 class ProtocolError(APIError):
     pass
+
+
+class AgentError(SmoothCodeError):
+    pass
+
+
+class StepLimitError(AgentError):
+    pass
+
+
+class TurnTimeoutError(AgentError):
+    pass

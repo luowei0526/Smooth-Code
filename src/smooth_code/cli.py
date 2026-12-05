@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import closing
 from pathlib import Path
 from typing import Annotated
@@ -8,8 +9,11 @@ from rich.console import Console
 from rich.text import Text
 
 from smooth_code.config import load_auth, load_settings
+from smooth_code.core.loop import AgentLoop
+from smooth_code.core.state import TurnState
 from smooth_code.llm.base import CompletionRequest, ContentDelta, Message, SystemMessage, UserMessage
-from smooth_code.llm.deepseek import DeepSeekClient
+from smooth_code.llm.deepseek import AsyncDeepSeekClient, DeepSeekClient
+from smooth_code.tools.calculator import CALCULATOR
 from smooth_code.utils.exceptions import SmoothCodeError
 from smooth_code.utils.logger import configure_logging
 
@@ -65,6 +69,52 @@ def chat(
             stdout.print()
         stderr.print(Text(str(error)))
         raise typer.Exit(1) from None
+
+
+@app.command()
+def agent(
+    prompt: Annotated[str, typer.Argument(help="交给 Agent 的任务。")],
+    stream: Annotated[bool, typer.Option("--stream/--no-stream", help="逐段输出模型正文。")] = True,
+    system: Annotated[str | None, typer.Option(help="可选的系统消息。")] = None,
+) -> None:
+    """运行一轮可调用计算器的 Agent 任务。"""
+    stdout = Console()
+    stderr = Console(stderr=True)
+    last_step = 0
+    line_open = False
+
+    def emit(step: int, text: str) -> None:
+        nonlocal last_step, line_open
+        if last_step != step and line_open:
+            stdout.print()
+        stdout.print(Text(text), end="", soft_wrap=True)
+        last_step = step
+        line_open = not text.endswith("\n")
+
+    try:
+        project_root = Path.cwd()
+        settings = load_settings(project_root)
+        configure_logging(settings.logging.level)
+        auth = load_auth(project_root)
+        state = TurnState(messages=[SystemMessage(content=system)] if system is not None else [])
+
+        async def run() -> None:
+            async with AsyncDeepSeekClient(auth, settings.llm) as client:
+                loop = AgentLoop(client, settings.agent, [CALCULATOR])
+                final = await loop.run_turn(prompt, state=state, stream=stream, on_text=emit)
+                if not stream and final.message.content:
+                    emit(state.steps, final.message.content)
+
+        asyncio.run(run())
+    except KeyboardInterrupt:
+        stderr.print("已中断。")
+        raise typer.Exit(130) from None
+    except SmoothCodeError as error:
+        stderr.print(Text(str(error)))
+        raise typer.Exit(1) from None
+    finally:
+        if line_open:
+            stdout.print()
 
 
 def main() -> None:

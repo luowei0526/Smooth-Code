@@ -74,10 +74,18 @@ class LogSettings(BaseModel):
     level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "WARNING"
 
 
+class AgentSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True, strict=True)
+
+    max_steps: PositiveInt = 8
+    turn_timeout_seconds: PositiveSeconds = 180.0
+
+
 class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     llm: LLMSettings = Field(default_factory=LLMSettings)
+    agent: AgentSettings = Field(default_factory=AgentSettings)
     logging: LogSettings = Field(default_factory=LogSettings)
 
 
@@ -98,6 +106,6 @@ def load_settings(project_root: Path) -> Settings:
     except FileNotFoundError:
         return Settings()
     except ValidationError:
-        raise ConfigError("config.toml 配置无效。请检查日志级别、Token 上限、超时和退避设置。") from None
+        raise ConfigError("config.toml 配置无效。请检查 LLM、Agent 和日志设置。") from None
     except (OSError, ValueError):
         raise ConfigError("无法读取 config.toml。请检查文件编码和 TOML 格式。") from None
