@@ -1,6 +1,10 @@
+from __future__ import annotations
+
 import asyncio
+import json
 from collections.abc import Callable, Iterable
 from contextlib import aclosing
+from typing import TYPE_CHECKING
 
 from smooth_code.config import AgentSettings
 from smooth_code.core.state import TurnState, TurnStatus
@@ -9,31 +13,57 @@ from smooth_code.llm.base import (
     AsyncLLMClient,
     CompletionRequest,
     CompletionResponse,
+    SystemMessage,
     ToolCall,
     ToolMessage,
     UserMessage,
 )
+from smooth_code.security.models import Operation, PermissionMode
+from smooth_code.sessions.journal import SessionJournal
 from smooth_code.tools.base import Tool
 from smooth_code.tools.registry import ToolRegistry
-from smooth_code.utils.exceptions import AgentError, ProtocolError, StepLimitError, TurnTimeoutError
+from smooth_code.utils.exceptions import AgentError, ProtocolError, SessionError, StepLimitError, TurnTimeoutError
+
+if TYPE_CHECKING:
+    from smooth_code.mcp.manager import MCPManager
 
 
 class AgentLoop:
-    def __init__(self, client: AsyncLLMClient, settings: AgentSettings, tools: ToolRegistry | Iterable[Tool]) -> None:
+    def __init__(self, client: AsyncLLMClient, settings: AgentSettings, tools: ToolRegistry | Iterable[Tool], *,
+                 mcp: MCPManager | None = None) -> None:
         self._client = client
         self._settings = settings
         self._tools = tools if isinstance(tools, ToolRegistry) else ToolRegistry(tools)
+        self._mcp = mcp
 
     async def run_turn(
         self,
-        prompt: str,
+        prompt: str | None,
         *,
         state: TurnState,
         stream: bool = True,
         on_text: Callable[[int, str], None] | None = None,
+        journal: SessionJournal | None = None,
+        system: SystemMessage | None = None,
+        permission_mode: PermissionMode = PermissionMode.DEFAULT,
+        retry_tool: str | None = None,
+        skip_tool: str | None = None,
     ) -> CompletionResponse:
         if state.status is not TurnStatus.READY:
             raise AgentError("请为每一轮任务提供新的 TurnState。")
+        if journal is None:
+            if prompt is None:
+                raise SessionError("恢复任务需要已保存的会话。")
+            state.messages.append(UserMessage(content=prompt))
+        else:
+            if prompt is not None:
+                journal.begin(UserMessage(content=prompt), permission_mode, system)
+            elif not journal.incomplete:
+                raise SessionError("该会话没有未完成的任务。")
+            else:
+                journal.status("running")
+            state.messages[:] = journal.messages
+            state.steps = journal.accepted_steps
         state.status = TurnStatus.RUNNING
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._settings.turn_timeout_seconds
@@ -46,7 +76,9 @@ class AgentLoop:
 
         try:
             async with timeout:
-                final = await self._run(prompt, state, stream, on_text, check_deadline)
+                if journal is not None and prompt is None:
+                    await self._recover(journal, state, retry_tool, skip_tool, check_deadline)
+                final = await self._run(state, stream, on_text, check_deadline, journal)
         except (TimeoutError, TurnTimeoutError) as error:
             if not timeout.expired() and not isinstance(error, TurnTimeoutError):
                 state.status = TurnStatus.FAILED
@@ -62,31 +94,40 @@ class AgentLoop:
         except Exception:
             state.status = TurnStatus.FAILED
             raise
-
-        state.status = TurnStatus.SUCCEEDED
+        else:
+            state.status = TurnStatus.SUCCEEDED
+        finally:
+            if journal is not None:
+                journal.status(state.status.value)
         return final
 
     async def _run(
         self,
-        prompt: str,
         state: TurnState,
         stream: bool,
         on_text: Callable[[int, str], None] | None,
         check_deadline: Callable[[], None],
+        journal: SessionJournal | None,
     ) -> CompletionResponse:
         used_ids: set[str] = set()
         for message in state.messages:
             if isinstance(message, AssistantMessage):
                 _add_call_ids(message.tool_calls or [], used_ids)
-        state.messages.append(UserMessage(content=prompt))
-
         while True:
             check_deadline()
-            request = CompletionRequest(
-                messages=state.messages,
-                tools=self._tools.definitions() or None,
-            )
+            if state.steps >= self._settings.max_steps:
+                raise StepLimitError("Agent 已达到最大模型步数，任务未完成。")
+            messages = state.messages
+            advertised = {}
+            if self._mcp is not None:
+                await self._mcp.refresh()
+                messages = self._mcp.request_messages(messages)
+                advertised = self._mcp.advertised()
+            check_deadline()
+            request = CompletionRequest(messages=messages, tools=self._tools.definitions() or None)
             state.steps += 1
+            if journal is not None:
+                journal.step = state.steps
             if stream:
                 response = await self._stream(request, state.steps, on_text, check_deadline)
             else:
@@ -94,24 +135,116 @@ class AgentLoop:
             check_deadline()
             message = response.message
             if response.finish_reason == "stop" and not message.tool_calls and message.content:
+                if journal is not None:
+                    message = journal.response(response, context=True)
+                    response = response.model_copy(update={"message": message})
                 state.messages.append(message)
                 return response
             if response.finish_reason != "tool_calls" or not message.tool_calls:
+                if journal is not None:
+                    journal.response(response, context=False)
                 if response.finish_reason == "length":
                     raise AgentError("DeepSeek 达到输出 Token 上限，Agent 回答未完成。")
                 raise ProtocolError("DeepSeek 未返回完整回答或有效的工具调用。")
 
-            _add_call_ids(message.tool_calls, used_ids)
+            try:
+                _add_call_ids(message.tool_calls, used_ids)
+            except ProtocolError:
+                if journal is not None:
+                    journal.response(response, context=False)
+                raise
+            if journal is not None:
+                state.messages.append(journal.response(response, context=True, mcp_tools=advertised or None))
             if state.steps >= self._settings.max_steps:
                 raise StepLimitError("Agent 已达到最大模型步数，任务未完成。")
 
-            results: list[ToolMessage] = []
-            for call in message.tool_calls:
+            if journal is not None:
+                for call in message.tool_calls:
+                    check_deadline()
+                    state.messages.append(await self._execute_durable(call, journal, check_deadline, advertised=advertised))
+            else:
+                results: list[ToolMessage] = []
+                for call in message.tool_calls:
+                    check_deadline()
+                    results.append((self._blocked_mcp(call, advertised) or await self._tools.dispatch(call)))
                 check_deadline()
-                results.append(await self._tools.dispatch(call))
+                state.messages.extend([message, *results])
+
+    async def _execute_durable(
+        self, call: ToolCall, journal: SessionJournal, check_deadline: Callable[[], None], *,
+        advertised: dict[str, str], retry: bool = False,
+    ) -> ToolMessage:
+        started = False
+
+        def before_execute(tool_call, access, arguments) -> None:
+            nonlocal started
             check_deadline()
-            # Publish the assistant message and the whole tool batch together.
-            state.messages.extend([message, *results])
+            journal.before_tool(tool_call, access, arguments)
+            check_deadline()
+            started = True
+
+        result = self._blocked_mcp(call, advertised) or await self._tools.dispatch(call, before_execute=before_execute)
+        if retry and not started:
+            error = json.loads(result.content).get("error", "tool_not_started")
+            raise SessionError(f"重试未开始（{error}），先前调用结果仍未知。")
+        return journal.result(result)
+
+    def _blocked_mcp(self, call: ToolCall, advertised: dict[str, str]) -> ToolMessage | None:
+        name = call.function.name
+        if not name.startswith("mcp_"):
+            return None
+        if self._mcp is None:
+            error = "mcp_service_unavailable"
+        else:
+            error = self._mcp.call_error(name, advertised)
+        if error is None:
+            return None
+        return ToolMessage(tool_call_id=call.id, content=json.dumps({"ok": False, "error": error}))
+
+    async def _recover(
+        self, journal: SessionJournal, state: TurnState, retry: str | None, skip: str | None,
+        check_deadline: Callable[[], None],
+    ) -> None:
+        pending = journal.pending()
+        advertised = journal.pending_mcp_tools()
+        uncertain = {}
+        for call in pending:
+            if self._blocked_mcp(call, advertised) is not None:
+                continue
+            started = journal.started(call.id)
+            if started is None:
+                continue
+            registered = self._tools.get(call.function.name)
+            access = registered.access if registered is not None else None
+            if not started.replay_safe or access is None or access.operation not in (
+                Operation.PURE, Operation.READ, Operation.REMOTE_READ,
+            ):
+                uncertain[call.id] = started
+        if (retry and skip) or (retry or skip) and (retry or skip) not in uncertain:
+            raise SessionError("请选择一个确实处于结果未知状态的工具调用 ID。")
+        # A decision must target the first blocked call, keeping the original execution order.
+        if uncertain:
+            first = next(iter(uncertain))
+            if (retry or skip) != first:
+                call = next(call for call in pending if call.id == first)
+                detail = json.dumps({"id": call.id, "tool": call.function.name, "arguments": call.function.arguments},
+                                    ensure_ascii=False)
+                raise SessionError(f"工具执行结果未知，请核查后使用 --retry-tool 或 --skip-tool。\n{detail}")
+        if pending and state.steps >= self._settings.max_steps:
+            raise StepLimitError("Agent 已达到最大模型步数。恢复前请提高 max_steps。")
+        for call in pending:
+            check_deadline()
+            if call.id == skip:
+                journal.recovery("skip", call.id)
+                message = ToolMessage(tool_call_id=call.id, content='{"ok":false,"error":"tool_outcome_unknown"}')
+                state.messages.append(journal.result(message, skipped=uncertain[call.id].fingerprint))
+            elif call.id in uncertain and call.id != retry:
+                raise SessionError(f"工具执行结果未知，请核查调用 {call.id} 后重试或跳过。")
+            else:
+                if call.id == retry:
+                    journal.recovery("retry", call.id)
+                state.messages.append(await self._execute_durable(call, journal, check_deadline,
+                                                                  advertised=advertised, retry=call.id == retry))
 
     async def _stream(
         self,

@@ -16,6 +16,7 @@ def auth() -> AuthSettings:
 
 def pytest_addoption(parser):
     parser.addoption("--live-deepseek", action="store_true", help="Run real DeepSeek API smoke tests.")
+    parser.addoption("--live-mcp", action="store_true", help="Run the actual MCP presets and read-only probes.")
 
 
 @pytest.fixture(scope="session")

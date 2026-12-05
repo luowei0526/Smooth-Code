@@ -1,5 +1,5 @@
 import asyncio
-from contextlib import closing
+from contextlib import AsyncExitStack, closing, contextmanager, nullcontext
 from pathlib import Path
 from typing import Annotated
 
@@ -13,13 +13,22 @@ from smooth_code.core.loop import AgentLoop
 from smooth_code.core.state import TurnState
 from smooth_code.llm.base import CompletionRequest, ContentDelta, Message, SystemMessage, UserMessage
 from smooth_code.llm.deepseek import AsyncDeepSeekClient, DeepSeekClient
+from smooth_code.mcp.manager import MCPManager
+from smooth_code.mcp.secrets import configured_secrets
 from smooth_code.security.confirmation import TerminalConfirmation, terminal_text
 from smooth_code.security.models import PermissionMode
+from smooth_code.sessions.manager import SessionManager
 from smooth_code.tools.builtin import create_tool_registry
-from smooth_code.utils.exceptions import SmoothCodeError
+from smooth_code.utils.exceptions import SessionError, SmoothCodeError
 from smooth_code.utils.logger import configure_logging
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_enable=False, add_completion=False)
+sessions = typer.Typer(no_args_is_help=True, help="管理当前工作区的会话。")
+app.add_typer(sessions, name="session")
+
+WorkspaceOption = Annotated[Path | None, typer.Option(help="工具工作区，默认为当前目录。")]
+ModeOption = Annotated[PermissionMode | None, typer.Option(help="覆盖权限模式。")]
+StreamOption = Annotated[bool, typer.Option("--stream/--no-stream", help="逐段输出模型正文。")]
 
 
 @app.callback()
@@ -78,10 +87,39 @@ def agent(
     prompt: Annotated[str, typer.Argument(help="交给 Agent 的任务。")],
     stream: Annotated[bool, typer.Option("--stream/--no-stream", help="逐段输出模型正文。")] = True,
     system: Annotated[str | None, typer.Option(help="可选的系统消息。")] = None,
-    workspace: Annotated[Path | None, typer.Option(help="工具工作区，默认为当前目录。")] = None,
-    permission_mode: Annotated[PermissionMode | None, typer.Option(help="覆盖配置文件中的权限模式。")] = None,
+    workspace: WorkspaceOption = None,
+    permission_mode: ModeOption = None,
+    session_id: Annotated[str | None, typer.Option("--session", help="在指定会话中开始新一轮。")] = None,
+    no_session: Annotated[bool, typer.Option("--no-session", help="临时运行，不持久化会话。")] = False,
+    no_mcp: Annotated[bool, typer.Option("--no-mcp", help="本次运行不连接 MCP 服务。")] = False,
 ) -> None:
     """运行一轮可使用工作区工具的 Agent 任务。"""
+    if session_id is not None and no_session:
+        raise typer.BadParameter("--session 和 --no-session 不能同时使用。")
+    _agent(prompt, stream, system, workspace, permission_mode, session_id, no_session=no_session, no_mcp=no_mcp)
+
+
+@sessions.command("resume")
+def resume_session(
+    identifier: str,
+    workspace: WorkspaceOption = None,
+    stream: StreamOption = True,
+    permission_mode: ModeOption = None,
+    retry_tool: Annotated[str | None, typer.Option(help="核查后重试结果未知的调用 ID。")] = None,
+    skip_tool: Annotated[str | None, typer.Option(help="将指定调用标记为结果未知并继续。")] = None,
+    no_mcp: Annotated[bool, typer.Option("--no-mcp", help="本次运行不连接 MCP 服务。")] = False,
+) -> None:
+    """恢复指定会话的未完成任务。"""
+    if retry_tool is not None and skip_tool is not None:
+        raise typer.BadParameter("--retry-tool 和 --skip-tool 不能同时使用。")
+    _agent(None, stream, None, workspace, permission_mode, identifier, retry_tool=retry_tool, skip_tool=skip_tool, no_mcp=no_mcp)
+
+
+def _agent(
+    prompt: str | None, stream: bool, system: str | None, workspace: Path | None,
+    permission_mode: PermissionMode | None, session_id: str | None, *, no_session: bool = False,
+    retry_tool: str | None = None, skip_tool: str | None = None, no_mcp: bool = False,
+) -> None:
     stdout = Console()
     stderr = Console(stderr=True)
     last_step = 0
@@ -100,30 +138,119 @@ def agent(
         settings = load_settings(project_root)
         configure_logging(settings.logging.level)
         auth = load_auth(project_root)
-        state = TurnState(messages=[SystemMessage(content=system)] if system is not None else [])
-        registry = create_tool_registry(
-            workspace or project_root,
-            permission_mode=permission_mode if permission_mode is not None else settings.permissions.mode,
-            confirm=TerminalConfirmation(stderr, secret=auth.api_key.get_secret_value()),
-        )
+        secret = auth.api_key.get_secret_value()
+        mcp_secrets = configured_secrets()
+        workspace = workspace or project_root
+        system_message = SystemMessage(content=system) if system is not None else None
+        if no_session:
+            store = nullcontext(None)
+        else:
+            manager = SessionManager(workspace)
+            session_id = session_id if session_id is not None else manager.create()
+            store = manager.open(session_id, secret=secret, secrets=mcp_secrets, writable=True)
 
-        async def run() -> None:
-            async with AsyncDeepSeekClient(auth, settings.llm) as client:
-                loop = AgentLoop(client, settings.agent, registry)
-                final = await loop.run_turn(prompt, state=state, stream=stream, on_text=emit)
-                if not stream and final.message.content:
-                    emit(state.steps, final.message.content)
+        with store as journal:
+            mode = permission_mode
+            if mode is None and prompt is None and journal is not None:
+                mode = journal.permission_mode
+            if mode is None:
+                mode = settings.permissions.mode
+            state = TurnState(messages=[system_message] if system_message is not None and journal is None else [])
+            registry = create_tool_registry(
+                workspace, permission_mode=mode, confirm=TerminalConfirmation(stderr, secret=secret),
+                output_directory=journal.output_directory if journal else None, session_output=journal is not None,
+            )
+            if journal is not None:
+                stderr.print(Text(f"会话 {journal.id}"))
 
-        asyncio.run(run())
+            async def run() -> None:
+                options = {"record_attempt": journal.request_attempt} if journal else {}
+                if mcp_secrets:
+                    options["protected_secrets"] = mcp_secrets
+                async with AsyncExitStack() as stack:
+                    mcp = None
+                    if settings.mcp.enabled and not no_mcp:
+                        mcp = await stack.enter_async_context(MCPManager(
+                            workspace, registry, settings.mcp, loaded=journal.load_mcp_tools() if journal else None,
+                            persist=journal.save_mcp_tools if journal else None, secrets=(secret, *mcp_secrets),
+                            report=lambda server, error: stderr.print(Text(terminal_text(f"MCP {server}：{error}"))),
+                        ))
+                    client = await stack.enter_async_context(AsyncDeepSeekClient(auth, settings.llm, **options))
+                    loop = AgentLoop(client, settings.agent, registry, mcp=mcp)
+                    final = await loop.run_turn(
+                        prompt, state=state, stream=stream, on_text=emit, journal=journal, system=system_message,
+                        permission_mode=mode, retry_tool=retry_tool, skip_tool=skip_tool,
+                    )
+                    if not stream and final.message.content:
+                        emit(state.steps, final.message.content)
+
+            asyncio.run(run())
     except KeyboardInterrupt:
         stderr.print("已中断。")
         raise typer.Exit(130) from None
     except SmoothCodeError as error:
-        stderr.print(Text(str(error)))
+        stderr.print(Text(terminal_text(str(error), multiline=True)))
         raise typer.Exit(1) from None
     finally:
         if line_open:
             stdout.print()
+
+
+@sessions.command("new")
+def new_session(workspace: WorkspaceOption = None) -> None:
+    """创建一个空会话并输出 ID。"""
+    with _session_cli_errors():
+        typer.echo(SessionManager(workspace or Path.cwd()).create())
+
+
+@sessions.command("list")
+def list_sessions(workspace: WorkspaceOption = None) -> None:
+    """列出工作区内的会话。"""
+    with _session_cli_errors():
+        for entry in SessionManager(workspace or Path.cwd()).list():
+            typer.echo(f'{entry["id"]}\t{entry["status"]}\t{entry["created_at"]}')
+
+
+@sessions.command("show")
+def show_session(identifier: str, workspace: WorkspaceOption = None) -> None:
+    """显示会话的原始消息记录。"""
+    with _session_cli_errors(), SessionManager(workspace or Path.cwd()).open(identifier) as journal:
+        for row in journal.records:
+            typer.echo(terminal_text(row.model_dump_json(exclude_none=True)))
+
+
+@sessions.command("export")
+def export_session(
+    identifier: str, output: Annotated[Path, typer.Option(help="UTF-8 JSONL 导出文件。")], workspace: WorkspaceOption = None,
+) -> None:
+    """将会话历史导出到新文件。"""
+    with _session_cli_errors():
+        SessionManager(workspace or Path.cwd()).export(identifier, output)
+
+
+@sessions.command("delete")
+def delete_session(
+    identifier: str, workspace: WorkspaceOption = None,
+    yes: Annotated[bool, typer.Option("--yes", help="确认永久删除指定会话。")] = False,
+) -> None:
+    """删除指定会话及其请求与工具输出。"""
+    with _session_cli_errors():
+        manager = SessionManager(workspace or Path.cwd())
+        if not yes:
+            with manager.open(identifier):
+                pass
+            if not typer.confirm(f"永久删除会话 {identifier}？", default=False, err=True):
+                raise SessionError("已取消删除。")
+        manager.delete(identifier)
+
+
+@contextmanager
+def _session_cli_errors():
+    try:
+        yield
+    except SessionError as error:
+        typer.echo(terminal_text(str(error), multiline=True), err=True)
+        raise typer.Exit(1) from None
 
 
 def main() -> None:

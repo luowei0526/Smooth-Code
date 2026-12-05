@@ -14,5 +14,10 @@ turn_timeout_seconds = 180.0
 [permissions]
 mode = "default"
 
+[mcp]
+enabled = true
+startup_timeout_seconds = 45.0
+call_timeout_seconds = 30.0
+
 [logging]
 level = "WARNING"

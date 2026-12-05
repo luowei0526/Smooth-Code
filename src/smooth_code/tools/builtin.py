@@ -18,11 +18,13 @@ def create_tool_registry(
     permission_mode: PermissionMode = PermissionMode.DEFAULT,
     confirm: Confirmer | None = None,
     rule_store: RuleStore | None = None,
+    session_output: bool = False,
 ) -> ToolRegistry:
     rules = rule_store if rule_store is not None else RuleStore(user_rules_directory())
     protected = (rules.directory, user_rules_directory(), Path(sys.prefix), Path(sys.base_prefix))
     workspace = Workspace(workspace_root, protected=protected)
-    output_workspace = Workspace(output_directory, protected=protected) if output_directory is not None else None
+    output_workspace = (Workspace(output_directory, protected=protected, session_output=session_output)
+                        if output_directory is not None else None)
     files = FileTools(workspace, output_workspace)
     permissions = PermissionManager(workspace, output_workspace=output_workspace, mode=permission_mode,
                                     rules=rules, confirm=confirm)

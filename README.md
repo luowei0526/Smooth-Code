@@ -32,6 +32,24 @@ uv run smooth-code agent --no-stream "计算 17 × 23。"
 
 `config.toml` 的 `[agent]` 默认为 8 次逻辑模型请求、180 秒整轮期限。期限覆盖模型请求、API 重试等待及工具处理。按 Ctrl+C 可中断任务，退出码为 130。
 
+## 会话管理
+
+`agent` 默认创建会话，ID 写入 stderr。使用 `--session <ID>` 在同一工作区继续对话，或用 `--no-session` 临时运行。`--system` 只在会话首轮设置。使用其他工作区时，为 `agent` 和 `session` 的各子命令传入同一个 `--workspace`。
+
+```powershell
+$id = uv run smooth-code session new
+uv run smooth-code agent --session $id "检查工作区的项目结构。"
+uv run smooth-code agent --session $id "继续刚才的分析。"
+uv run smooth-code session list
+uv run smooth-code session show $id
+uv run smooth-code session export $id --output conversation.jsonl
+uv run smooth-code session delete $id
+```
+
+会话存放在工作区的 `data/sessions/`，由 Git 忽略。目录包含原始消息、每次 DeepSeek 请求正文、运行事件、进度和工具结果。`ReadToolOutput` 使用当前会话独立的输出目录，普通文件工具无法访问会话存储。`summary.json` 为后续结构化摘要预留。
+
+中断后运行 `uv run smooth-code session resume $id`。恢复会沿用已提交的工具结果。工具已开始写入或执行命令但结果未知时，先核查工作区，再用 `--retry-tool <调用ID>` 经权限检查重试，或用 `--skip-tool <调用ID>` 将结果标记为未知并继续。恢复继承该轮权限模式，可用 `--permission-mode` 覆盖。同一会话一次只允许一个进程操作。
+
 ## 工作区工具
 
 ```powershell
@@ -50,7 +68,7 @@ uv run smooth-code agent --workspace 'D:\Projects\my-project' '找出 README 中
 | `SearchFiles` | 使用相对 glob 查找文件，`**` 可匹配任意目录深度 |
 | `SearchText` | 搜索字面文本，返回路径、行号和匹配预览 |
 | `RunCommand` | 执行受审查的 Python 版本查询，返回 stdout、stderr 和退出码 |
-| `ReadToolOutput` | 从调用方注入的输出目录分页读取现有文件。普通 CLI 返回 `output_unavailable` |
+| `ReadToolOutput` | 从当前会话或调用方注入的输出目录分页读取现有文件。临时运行时返回 `output_unavailable` |
 
 目录和搜索工具最多返回 100 项。文件读取每页默认 200 行，最多返回 64 KiB 的完整文本行。命令清单接受 `python --version` 和 `python -V`，使用 Smooth Code 当前的解释器。命令检查和路径检查在所有模式下生效。
 
@@ -71,6 +89,22 @@ uv run smooth-code agent --permission-mode plan '审阅项目结构并给出修�
 终端确认显示工具、目标和参数。选择 `a` 允许一次、`p` 永久允许或 `d` 拒绝。较长参数可用 `v` 展开。Windows 上按单键选择，其他终端输入选项后按 Enter。确认等待计入整轮时限，无交互终端时需要确认的调用会被拒绝。
 
 永久授权只匹配同一工作区、工具、操作、目标及参数。规则指纹保存在当前用户的 `SmoothCode/permissions/rules.sqlite3`，Windows 使用 `%LOCALAPPDATA%`，其他平台使用 `$XDG_CONFIG_HOME` 或 `~/.config`。用户可在 Smooth Code 关闭后移除该数据库以清除永久授权。
+
+## MCP 渐进式加载
+
+`agent` 和 `session resume` 启动时并行连接 Context7、GitHub、Serena、Fetch 和 Git。单个服务缺少凭据、超时或连接失败时，Agent 会在 stderr 报告该服务的状态，并继续使用可用服务和内置工具。`--no-mcp` 关闭本次连接，`config.toml` 的 `[mcp]` 可关闭默认连接或调整启动及调用时限。
+
+| 服务 | 连接与本阶段可调用工具 |
+| --- | --- |
+| Context7 | 官方 HTTPS 服务。可选设置 `CONTEXT7_API_KEY`。可加载 `resolve-library-id`、`query-docs` |
+| GitHub | 官方 HTTPS 只读服务。需要 `GITHUB_PERSONAL_ACCESS_TOKEN`。可加载 `get_me`、`get_file_contents` |
+| Serena | `uvx` 启动固定版本，在临时项目中读取经工作区权限检查的文件副本。可加载 `read_file` |
+| Fetch | `uvx` 启动固定版本。`fetch` 接受公开的 HTTPS URL |
+| Git | `uvx` 启动固定版本。工作区需要是含本地 `.git` 目录的 Git 仓库根目录。可加载 `git_status` |
+
+从本机环境变量提供 MCP 凭据，例如 PowerShell 中已配置的 `CONTEXT7_API_KEY` 和 `GITHUB_PERSONAL_ACCESS_TOKEN`。初次使用本地预设时，uvx 可能下载对应软件包，Serena 使用 Python 3.13；Smooth Code 本身仍用 Python 3.12。
+
+新会话的首个请求只收到 MCP 工具目录和 `LoadMCP`。已审核工具经 `LoadMCP` 注册后，下一次模型请求才收到它的完整参数 Schema。已有会话重新打开时会按在线定义版本恢复已加载项。MCP 工具调用与内置工具走相同的权限和会话记录流程。
 
 ## 可选镜像
 
@@ -107,3 +141,5 @@ uv run pytest --live-deepseek tests/test_live_deepseek.py
 ```
 
 只验证 Agent 的工作区读取时，在同一命令末尾添加 `-k reads_workspace_file`。
+
+显式联调 MCP 服务时运行 `uv run pytest --live-mcp tests/test_live_mcp.py`。测试使用独立临时工作区和只读调用。缺少 GitHub 凭据时跳过其用例。

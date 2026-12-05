@@ -30,3 +30,7 @@ class StepLimitError(AgentError):
 
 class TurnTimeoutError(AgentError):
     pass
+
+
+class SessionError(SmoothCodeError):
+    pass

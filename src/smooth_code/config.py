@@ -88,6 +88,14 @@ class PermissionSettings(BaseModel):
     mode: PermissionMode = PermissionMode.DEFAULT
 
 
+class MCPSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    enabled: bool = True
+    startup_timeout_seconds: PositiveSeconds = 45.0
+    call_timeout_seconds: PositiveSeconds = 30.0
+
+
 class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
@@ -95,6 +103,7 @@ class Settings(BaseModel):
     agent: AgentSettings = Field(default_factory=AgentSettings)
     logging: LogSettings = Field(default_factory=LogSettings)
     permissions: PermissionSettings = Field(default_factory=PermissionSettings)
+    mcp: MCPSettings = Field(default_factory=MCPSettings)
 
 
 def load_auth(project_root: Path) -> AuthSettings:
@@ -114,6 +123,6 @@ def load_settings(project_root: Path) -> Settings:
     except FileNotFoundError:
         return Settings()
     except ValidationError:
-        raise ConfigError("config.toml 配置无效。请检查 LLM、Agent、权限和日志设置。") from None
+        raise ConfigError("config.toml 配置无效。请检查 LLM、Agent、权限、MCP 和日志设置。") from None
     except (OSError, ValueError):
         raise ConfigError("无法读取 config.toml。请检查文件编码和 TOML 格式。") from None

@@ -296,7 +296,7 @@ def test_cli_agent_displays_text_without_tool_payload(monkeypatch, auth, stream)
         auth, settings, transport=httpx.MockTransport(respond)
     ))
     options = [] if stream else ["--no-stream"]
-    result = CliRunner().invoke(cli.app, ["agent", "compute", "--system", "中文", *options])
+    result = CliRunner().invoke(cli.app, ["agent", "compute", "--system", "中文", "--no-session", "--no-mcp", *options])
     assert result.exit_code == 0, result.exception
     assert result.stdout == ("正在计算\\x1b[2J\n391\n" if stream else "391\n")
     assert result.stderr == ""
@@ -342,7 +342,7 @@ def test_cli_workspace_tools_are_selectable_and_return_results(monkeypatch, auth
         auth, settings, transport=httpx.MockTransport(respond)
     ))
     with TemporaryDirectory(prefix="smooth-code-cli-workspace-") as directory:
-        result = CliRunner().invoke(cli.app, ["agent", "创建笔记并读回确认", "--workspace", directory, "--no-stream"])
+        result = CliRunner().invoke(cli.app, ["agent", "创建笔记并读回确认", "--workspace", directory, "--no-session", "--no-mcp", "--no-stream"])
         assert result.exit_code == 0, result.exception
         assert result.stdout == "已写入并确认。\n"
         assert (Path(directory) / "note.txt").read_text(encoding="utf-8") == "测试内容"
@@ -371,6 +371,6 @@ def test_cli_permission_mode_overrides_config(monkeypatch, auth, override):
     ))
     with TemporaryDirectory(prefix="smooth-code-cli-permissions-") as directory:
         flags = ["--permission-mode", "trust"] if override else []
-        result = CliRunner().invoke(cli.app, ["agent", "创建笔记", "--workspace", directory, *flags])
+        result = CliRunner().invoke(cli.app, ["agent", "创建笔记", "--workspace", directory, "--no-session", "--no-mcp", *flags])
         assert result.exit_code == 0, result.exception
         assert (Path(directory) / "note.txt").exists() is override

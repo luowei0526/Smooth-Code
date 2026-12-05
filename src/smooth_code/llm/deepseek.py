@@ -33,10 +33,11 @@ logger = logging.getLogger(__name__)
 
 
 class _DeepSeekRequest:
-    def __init__(self, auth: AuthSettings, settings: LLMSettings) -> None:
+    def __init__(self, auth: AuthSettings, settings: LLMSettings, protected_secrets: tuple[str, ...] = ()) -> None:
         self._auth = auth
         self._settings = settings
         self._endpoint = f"{str(auth.base_url).rstrip('/')}/chat/completions"
+        self._protected_secrets = protected_secrets
 
     def _timeout(self) -> httpx.Timeout:
         return httpx.Timeout(self._settings.read_timeout, connect=self._settings.connect_timeout)
@@ -64,7 +65,7 @@ class _DeepSeekRequest:
         key = self._auth.api_key.get_secret_value()
         try:
             payload = self._payload(request, stream)
-            if _contains_secret(payload, key):
+            if any(_contains_secret(payload, secret) for secret in (key, *self._protected_secrets) if secret):
                 raise RequestError("请求内容包含已配置的 API Key，已取消发送。")
             body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
         except (ValueError, RecursionError):
@@ -148,9 +149,12 @@ class AsyncDeepSeekClient(_DeepSeekRequest):
         *,
         transport: httpx.AsyncBaseTransport | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        record_attempt: Callable[[bytes, int], None] | None = None,
+        protected_secrets: tuple[str, ...] = (),
     ) -> None:
-        super().__init__(auth, settings)
+        super().__init__(auth, settings, protected_secrets)
         self._sleep = sleep
+        self._record_attempt = record_attempt
         self._http = httpx.AsyncClient(timeout=self._timeout(), follow_redirects=False, transport=transport)
 
     async def __aenter__(self) -> Self:
@@ -175,6 +179,8 @@ class AsyncDeepSeekClient(_DeepSeekRequest):
         headers, body = self._encode(request, stream)
         emitted = False
         for attempt in range(self._settings.max_retries + 1):
+            if self._record_attempt is not None:
+                self._record_attempt(body, attempt + 1)
             result = None
             try:
                 async with self._http.stream("POST", self._endpoint, headers=headers, content=body) as response:

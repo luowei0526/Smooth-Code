@@ -39,6 +39,10 @@ class PermissionManager:
             raise ToolInputError("permission_undeclared")
 
         operation = access.operation
+        if operation is Operation.REMOTE_READ and (
+            not access.source.startswith("mcp:") or access.path_argument is not None or access.output_scope
+        ):
+            raise ToolInputError("permission_undeclared")
         if operation is Operation.COMMAND:
             if tool != "RunCommand" or access.source != "local" or access.path_argument != "cwd":
                 raise ToolInputError("command_blocked")
@@ -56,7 +60,7 @@ class PermissionManager:
                 raise ToolInputError("invalid_path")
             target = scope.path(value)
             effective[path_argument] = str(target)
-        elif operation is not Operation.PURE or access.output_scope:
+        elif operation not in (Operation.PURE, Operation.REMOTE_READ) or access.output_scope:
             raise ToolInputError("permission_undeclared")
 
         if operation is Operation.CREATE and access.overwrite_argument is not None:

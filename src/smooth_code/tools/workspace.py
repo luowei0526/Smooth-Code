@@ -11,7 +11,7 @@ _INTERNAL_NAMES = frozenset({"auth.json", ".git", ".venv", ".pytest_cache", "__p
 
 
 class Workspace:
-    def __init__(self, root: Path, *, protected: tuple[Path, ...] = ()) -> None:
+    def __init__(self, root: Path, *, protected: tuple[Path, ...] = (), session_output: bool = False) -> None:
         try:
             self.root = root.resolve(strict=True)
         except (OSError, RuntimeError, ValueError):
@@ -19,6 +19,7 @@ class Workspace:
         if not self.root.is_dir():
             raise AgentError("工作区必须是目录。")
         self._protected = tuple(location for path in protected for location in (path.absolute(), path.resolve()))
+        self._session_output = session_output
 
     def path(self, value: str) -> Path:
         windows_path = PureWindowsPath(value)
@@ -67,6 +68,9 @@ class Workspace:
         if any(part.casefold() in _INTERNAL_NAMES for part in path.relative_to(self.root).parts):
             raise ToolInputError("excluded_path")
         if any(path.is_relative_to(protected) for protected in self._protected):
+            raise ToolInputError("excluded_path")
+        parts = tuple(part.casefold() for part in path.parts)
+        if not self._session_output and any(pair == ("data", "sessions") for pair in zip(parts, parts[1:])):
             raise ToolInputError("excluded_path")
 
     def _check_links(self, path: Path) -> None:

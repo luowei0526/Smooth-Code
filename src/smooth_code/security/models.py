@@ -14,6 +14,7 @@ class PermissionMode(StrEnum):
 class Operation(StrEnum):
     PURE = "pure"
     READ = "read"
+    REMOTE_READ = "remote_read"
     CREATE = "create"
     WRITE = "write"
     COMMAND = "command"

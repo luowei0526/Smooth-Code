@@ -1,5 +1,5 @@
 import json
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from copy import deepcopy
 from dataclasses import dataclass
 
@@ -7,11 +7,15 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 from jsonschema.exceptions import ValidationError as SchemaValidationError
 from pydantic import JsonValue
+from referencing import Registry
 
 from smooth_code.llm.base import ToolCall, ToolDefinition, ToolMessage
+from smooth_code.security.models import ToolAccess
 from smooth_code.security.permission_manager import PermissionManager
 from smooth_code.tools.base import Tool, ToolInputError
-from smooth_code.utils.exceptions import AgentError, ProtocolError
+from smooth_code.utils.exceptions import AgentError, ProtocolError, SessionError
+
+type BeforeExecute = Callable[[ToolCall, ToolAccess, dict[str, JsonValue]], None]
 
 
 @dataclass(frozen=True)
@@ -38,7 +42,8 @@ class ToolRegistry:
             Draft202012Validator.check_schema(registered.parameters)
         except SchemaError:
             raise AgentError("Agent 工具参数 Schema 无效。") from None
-        self._entries[tool.name] = _Registration(registered, Draft202012Validator(registered.parameters))
+        validator = Draft202012Validator(registered.parameters, registry=Registry())
+        self._entries[tool.name] = _Registration(registered, validator)
 
     def unregister(self, name: str) -> bool:
         return self._entries.pop(name, None) is not None
@@ -52,7 +57,9 @@ class ToolRegistry:
     def definitions(self) -> list[ToolDefinition]:
         return [entry.tool.definition.model_copy(deep=True) for entry in self._entries.values()]
 
-    async def dispatch(self, call: ToolCall) -> ToolMessage:
+    async def dispatch(
+        self, call: ToolCall, *, before_execute: BeforeExecute | None = None,
+    ) -> ToolMessage:
         entry = self._entries.get(call.function.name)
         if entry is None:
             content = _failure("unknown_tool")
@@ -72,14 +79,33 @@ class ToolRegistry:
             else:
                 try:
                     effective = await self._permissions.authorize(entry.tool.name, entry.tool.access, arguments)
-                    value = await entry.tool.execute(effective)
                 except ToolInputError as error:
                     content = _failure(error.code, error.result)
                 except Exception:
                     content = _failure("tool_execution_failed")
                 else:
-                    content = _encode({"ok": True, "result": value})
+                    content = await _execute(entry, call, effective, before_execute)
         return ToolMessage(content=content, tool_call_id=call.id)
+
+
+async def _execute(
+    entry: _Registration, call: ToolCall, arguments: dict[str, JsonValue], before_execute: BeforeExecute | None,
+) -> str:
+    if before_execute is not None:
+        assert entry.tool.access is not None  # Authorization has already checked the declaration.
+        try:
+            before_execute(call, entry.tool.access, arguments)
+        except ToolInputError as error:
+            return _failure(error.code, error.result)
+    try:
+        value = await entry.tool.execute(arguments)
+    except ToolInputError as error:
+        return _failure(error.code, error.result)
+    except SessionError:
+        raise
+    except Exception:
+        return _failure("tool_execution_failed")
+    return _encode({"ok": True, "result": value})
 
 
 def _failure(code: str, result: JsonValue = None) -> str:
