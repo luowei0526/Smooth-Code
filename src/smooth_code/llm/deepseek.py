@@ -27,17 +27,28 @@ from smooth_code.llm.base import (
     TokenUsage,
     ToolCall,
 )
+from smooth_code.llm.tokens import RequestMeasure, TokenCounter, encode_payload
 from smooth_code.utils.exceptions import APIError, ProtocolError, RequestError
 
 logger = logging.getLogger(__name__)
 
 
 class _DeepSeekRequest:
-    def __init__(self, auth: AuthSettings, settings: LLMSettings, protected_secrets: tuple[str, ...] = ()) -> None:
+    def __init__(
+        self, auth: AuthSettings, settings: LLMSettings, protected_secrets: tuple[str, ...] = (),
+        *, counter: TokenCounter | None = None, purpose: str,
+    ) -> None:
         self._auth = auth
         self._settings = settings
         self._endpoint = f"{str(auth.base_url).rstrip('/')}/chat/completions"
         self._protected_secrets = protected_secrets
+        self.counter = counter if counter is not None else TokenCounter()
+        self._purpose = purpose
+        self.context_window = settings.context_window
+        self.max_output_tokens = settings.max_output_tokens
+        if (self.context_window is None and auth.base_url.host == "api.deepseek.com"
+                and auth.model in {"deepseek-flash", "deepseek-v4-pro"}):
+            self.context_window = 1_000_000
 
     def _timeout(self) -> httpx.Timeout:
         return httpx.Timeout(self._settings.read_timeout, connect=self._settings.connect_timeout)
@@ -50,7 +61,12 @@ class _DeepSeekRequest:
                 message.setdefault("content", None)
         payload.update(model=self._auth.model, stream=stream)
         max_tokens = payload.pop("max_output_tokens", self._settings.max_output_tokens)
-        context_window = self._settings.context_window
+        context_window = self.context_window
+        if max_tokens is None and context_window is not None:
+            default_reserve = self._default_reserve(request)
+            cap = max(1, context_window // 4)
+            if cap < default_reserve:
+                max_tokens = cap
         if max_tokens is not None:
             if context_window is not None and max_tokens >= context_window:
                 raise RequestError("输出 Token 上限必须小于 context_window。")
@@ -61,15 +77,33 @@ class _DeepSeekRequest:
             payload["stream_options"] = {"include_usage": True}
         return payload
 
-    def _encode(self, request: CompletionRequest, stream: bool) -> tuple[dict[str, str], bytes]:
-        key = self._auth.api_key.get_secret_value()
+    @staticmethod
+    def _default_reserve(request: CompletionRequest) -> int:
+        return 8192 if request.thinking is False else 65536
+
+    def measure(self, request: CompletionRequest, *, stream: bool = False) -> RequestMeasure:
         try:
             payload = self._payload(request, stream)
+            key = self._auth.api_key.get_secret_value()
             if any(_contains_secret(payload, secret) for secret in (key, *self._protected_secrets) if secret):
                 raise RequestError("请求内容包含已配置的 API Key，已取消发送。")
-            body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            body = encode_payload(payload)
         except (ValueError, RecursionError):
             raise RequestError("请求数据无法编码为有效的 JSON。") from None
+        budget = None
+        if self.context_window is not None:
+            budget = self.context_window - payload.get("max_tokens", self._default_reserve(request))
+        return RequestMeasure(body, self.counter.count(body), budget)
+
+    def _encode(self, request: CompletionRequest, stream: bool) -> tuple[dict[str, str], bytes]:
+        measure = self.measure(request, stream=stream)
+        logger.info("LLM request %s: input_tokens=%d method=%s input_budget=%s",
+                    self._purpose, measure.estimate.tokens, measure.estimate.method, measure.input_budget)
+        if not measure.fits:
+            raise RequestError(f"请求预计使用 {measure.estimate.tokens} Token，"
+                               f"超过模型输入预算 {measure.input_budget} Token。")
+        key = self._auth.api_key.get_secret_value()
+        body = measure.body
         return {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}, body
 
     def _retry_delay(self, failure: _RequestFailure, attempt: int, emitted: bool) -> float:
@@ -91,8 +125,9 @@ class DeepSeekClient(_DeepSeekRequest):
         *,
         transport: httpx.BaseTransport | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        counter: TokenCounter | None = None,
     ) -> None:
-        super().__init__(auth, settings)
+        super().__init__(auth, settings, counter=counter, purpose="chat")
         self._sleep = sleep
         self._http = httpx.Client(timeout=self._timeout(), follow_redirects=False, transport=transport)
 
@@ -151,8 +186,10 @@ class AsyncDeepSeekClient(_DeepSeekRequest):
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         record_attempt: Callable[[bytes, int], None] | None = None,
         protected_secrets: tuple[str, ...] = (),
+        counter: TokenCounter | None = None,
+        purpose: str = "agent",
     ) -> None:
-        super().__init__(auth, settings, protected_secrets)
+        super().__init__(auth, settings, protected_secrets, counter=counter, purpose=purpose)
         self._sleep = sleep
         self._record_attempt = record_attempt
         self._http = httpx.AsyncClient(timeout=self._timeout(), follow_redirects=False, transport=transport)

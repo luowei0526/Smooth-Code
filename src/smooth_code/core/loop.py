@@ -8,18 +8,21 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
-from smooth_code.config import AgentSettings
+from smooth_code.config import AgentSettings, ContextSettings
+from smooth_code.core.context import Complete, ContextManager
 from smooth_code.core.state import TurnState, TurnStatus
 from smooth_code.llm.base import (
     AssistantMessage,
     AsyncLLMClient,
     CompletionRequest,
     CompletionResponse,
+    Message,
     SystemMessage,
     ToolCall,
     ToolMessage,
     UserMessage,
 )
+from smooth_code.llm.tokens import RequestMeasure, TokenCounter, encode_payload
 from smooth_code.security.models import Operation, PermissionMode
 from smooth_code.sessions.journal import SessionJournal
 from smooth_code.tools.base import Tool
@@ -32,13 +35,18 @@ if TYPE_CHECKING:
 
 
 class AgentLoop:
-    def __init__(self, client: AsyncLLMClient, settings: AgentSettings, tools: ToolRegistry | Iterable[Tool], *,
-                 mcp: MCPManager | None = None, output_manager: ToolOutputManager | None = None) -> None:
+    def __init__(
+        self, client: AsyncLLMClient, settings: AgentSettings, tools: ToolRegistry | Iterable[Tool], *,
+        mcp: MCPManager | None = None, output_manager: ToolOutputManager | None = None,
+        context_settings: ContextSettings | None = None, summarize_context: Complete | None = None,
+    ) -> None:
         self._client = client
         self._settings = settings
         self._tools = tools if isinstance(tools, ToolRegistry) else ToolRegistry(tools)
         self._mcp = mcp
         self._output_manager = output_manager
+        self._context_settings = context_settings or ContextSettings()
+        self._summarize_context = summarize_context or client.complete
 
     async def run_turn(
         self,
@@ -88,10 +96,33 @@ class AgentLoop:
                     else:
                         outputs = ToolOutputManager(journal.output_directory, cache_directory=journal.directory)
                 outputs.begin_turn()
+                context_directory = (journal.directory if journal else
+                                     Path(stack.enter_context(TemporaryDirectory(prefix="smooth-code-context-"))))
+                wire_measure = getattr(self._client, "measure", None)
+                counter = TokenCounter()
+
+                def measure(request: CompletionRequest, stream: bool) -> RequestMeasure:
+                    if wire_measure is not None:
+                        return wire_measure(request, stream=stream)
+                    body = encode_payload(request.model_dump(mode="json", exclude_none=True) | {"stream": stream})
+                    return RequestMeasure(body, counter.count(body))
+
+                window = getattr(self._client, "context_window", None)
+                summary_tokens = min(8192, getattr(self._client, "max_output_tokens", None) or 8192)
+                if window is not None:
+                    summary_tokens = min(summary_tokens, max(1, window // 8))
+                context = ContextManager(
+                    self._context_settings, measure=measure, summarize=self._summarize_context,
+                    output_tokens=summary_tokens, directory=context_directory, journal=journal,
+                )
+                if journal is not None:
+                    archive = context.archive_tool()
+                    self._tools.register(archive)
+                    stack.callback(self._tools.unregister, archive.name)
                 async with timeout:
                     if journal is not None and prompt is None:
                         await self._recover(journal, state, retry_tool, skip_tool, check_deadline)
-                    final = await self._run(state, stream, on_text, check_deadline, journal, outputs, deadline)
+                    final = await self._run(state, stream, on_text, check_deadline, journal, outputs, context, deadline)
         except (TimeoutError, TurnTimeoutError) as error:
             if not timeout.expired() and not isinstance(error, TurnTimeoutError):
                 state.status = TurnStatus.FAILED
@@ -122,6 +153,7 @@ class AgentLoop:
         check_deadline: Callable[[], None],
         journal: SessionJournal | None,
         outputs: ToolOutputManager,
+        context: ContextManager,
         deadline: float,
     ) -> CompletionResponse:
         used_ids: set[str] = set()
@@ -137,10 +169,16 @@ class AgentLoop:
             advertised = {}
             if self._mcp is not None:
                 await self._mcp.refresh()
-                messages = self._mcp.request_messages(messages)
                 advertised = self._mcp.advertised()
+            definitions = self._tools.definitions() or None
+
+            def build(history: list[Message]) -> CompletionRequest:
+                if self._mcp is not None:
+                    history = self._mcp.request_messages(history)
+                return CompletionRequest(messages=history, tools=definitions)
+
+            request = await context.prepare(messages, build=build, stream=stream)
             check_deadline()
-            request = CompletionRequest(messages=messages, tools=self._tools.definitions() or None)
             state.steps += 1
             if journal is not None:
                 journal.step = state.steps

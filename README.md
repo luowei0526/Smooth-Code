@@ -46,7 +46,7 @@ uv run smooth-code session export $id --output conversation.jsonl
 uv run smooth-code session delete $id
 ```
 
-会话存放在工作区的 `data/sessions/`，由 Git 忽略。目录包含原始消息、每次 DeepSeek 请求正文、运行事件、进度和工具结果。`ReadToolOutput` 使用当前会话独立的输出目录，普通文件工具无法访问会话存储。`summary.json` 为后续结构化摘要预留。
+会话存放在工作区的 `data/sessions/`，由 Git 忽略。目录包含原始消息、每次 DeepSeek 请求正文、运行事件、进度和工具结果。`ReadToolOutput` 使用当前会话独立的输出目录，普通文件工具无法访问会话存储。`summary.json` 保存已提交的结构化摘要及原始历史覆盖范围。
 
 中断后运行 `uv run smooth-code session resume $id`。恢复会沿用已提交的工具结果。工具已开始写入或执行命令但结果未知时，先核查工作区，再用 `--retry-tool <调用ID>` 经权限检查重试，或用 `--skip-tool <调用ID>` 将结果标记为未知并继续。恢复继承该轮权限模式，可用 `--permission-mode` 覆盖。同一会话一次只允许一个进程操作。
 
@@ -105,6 +105,16 @@ uv run smooth-code agent --permission-mode plan '审阅项目结构并给出修�
 终端确认显示工具、目标和参数。选择 `a` 允许一次、`p` 永久允许或 `d` 拒绝。较长参数可用 `v` 展开。Windows 上按单键选择，其他终端输入选项后按 Enter。确认等待计入整轮时限，无交互终端时需要确认的调用会被拒绝。
 
 永久授权只匹配同一工作区、工具、操作、目标及参数。规则指纹保存在当前用户的 `SmoothCode/permissions/rules.sqlite3`，Windows 使用 `%LOCALAPPDATA%`，其他平台使用 `$XDG_CONFIG_HOME` 或 `~/.config`。用户可在 Smooth Code 关闭后移除该数据库以清除永久授权。
+
+## 上下文管理
+
+`[context].compress_threshold_tokens` 默认为 `350000`。如果配置了更小的模型窗口，Agent 会先为输出预留额度，并根据实际输入预算提前压缩。自定义端点或未知模型可以用 `[llm].context_window` 和 `max_output_tokens` 指定边界。
+
+客户端按请求正文估算输入 Token，包含消息、MCP 目录和工具定义。项目根目录有可用的 `deepseek_v4_tokenizer/tokenizer.json` 时使用本地分词器，否则按 UTF-8 字节做保守估算。会话事件保存实际发送请求的估算值和计数方法。可将日志级别设为 `INFO` 查看这些估算。
+
+压缩保留原始 System Prompt、最近五轮完整交互和当前进行中的整轮交互。独立的非流式请求合并旧摘要与新增历史，压缩前后的请求快照保存在会话目录。原始消息仍可通过 `session show` 或 `session export` 查看。Agent 可以用 `ReadArchivedMessage` 分页读取当前会话摘要引用的用户消息。
+
+摘要生成失败时，剩余输入预算充足的会话会沿用已提交的摘要和待压缩历史。输入超出预算或摘要失败且模型窗口未知时，可以调整模型或配置后使用 `session resume` 继续。受保护的最近对话和工具事务会作为整体保留。
 
 ## MCP 渐进式加载
 

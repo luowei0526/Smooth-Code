@@ -70,8 +70,8 @@ def test_chat_output_modes_and_api_failure(monkeypatch, project_dir, auth):
         payloads.append(json.loads(request.content))
         return next(replies)
 
-    monkeypatch.setattr(cli, "DeepSeekClient", lambda auth, settings: DeepSeekClient(
-        auth, settings, transport=httpx.MockTransport(handle)
+    monkeypatch.setattr(cli, "DeepSeekClient", lambda auth, settings, **kwargs: DeepSeekClient(
+        auth, settings, transport=httpx.MockTransport(handle), **kwargs,
     ))
     text = runner.invoke(cli.app, ["chat", "hi", "--no-stream", "--system", "test"])
     assert (text.exit_code, text.stdout, text.stderr) == (0, "[hello]\n", "")

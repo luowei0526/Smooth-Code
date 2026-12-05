@@ -86,6 +86,7 @@ class CompletionRequest(BaseModel):
     tool_choice: Literal["none", "auto", "required"] | NamedToolChoice | None = None
     thinking: bool | None = None
     max_output_tokens: Annotated[PositiveInt, Field(strict=True)] | None = None
+    response_format: dict[Literal["type"], Literal["json_object"]] | None = None
 
 
 class TokenUsage(BaseModel):

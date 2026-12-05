@@ -14,6 +14,7 @@ from smooth_code.core.loop import AgentLoop
 from smooth_code.core.state import TurnState
 from smooth_code.llm.base import CompletionRequest, ContentDelta, Message, SystemMessage, UserMessage
 from smooth_code.llm.deepseek import AsyncDeepSeekClient, DeepSeekClient
+from smooth_code.llm.tokens import TokenCounter
 from smooth_code.mcp.manager import MCPManager
 from smooth_code.mcp.secrets import configured_secrets
 from smooth_code.security.confirmation import TerminalConfirmation, terminal_text
@@ -59,7 +60,8 @@ def chat(
         messages.append(UserMessage(content=prompt))
         request = CompletionRequest(messages=messages)
 
-        with DeepSeekClient(auth, settings.llm) as client:
+        counter = TokenCounter(project_root / "deepseek_v4_tokenizer" / "tokenizer.json")
+        with DeepSeekClient(auth, settings.llm, counter=counter) as client:
             if stream:
                 with closing(client.stream(request)) as events:
                     for event in events:
@@ -140,6 +142,7 @@ def _agent(
         settings = load_settings(project_root)
         configure_logging(settings.logging.level)
         auth = load_auth(project_root)
+        counter = TokenCounter(project_root / "deepseek_v4_tokenizer" / "tokenizer.json")
         secret = auth.api_key.get_secret_value()
         mcp_secrets = configured_secrets()
         workspace = workspace or project_root
@@ -168,9 +171,12 @@ def _agent(
                 stderr.print(Text(f"会话 {journal.id}"))
 
             async def run() -> None:
-                options = {"record_attempt": journal.request_attempt} if journal else {}
-                if mcp_secrets:
-                    options["protected_secrets"] = mcp_secrets
+                def options(record=None) -> dict:
+                    kwargs = {"counter": counter, "protected_secrets": mcp_secrets}
+                    if record is not None:
+                        kwargs["record_attempt"] = lambda body, attempt: record(body, attempt, counter.count(body))
+                    return kwargs
+
                 async with AsyncExitStack() as stack:
                     mcp = None
                     if settings.mcp.enabled and not no_mcp:
@@ -179,27 +185,37 @@ def _agent(
                             persist=journal.save_mcp_tools if journal else None, secrets=(secret, *mcp_secrets),
                             report=lambda server, error: stderr.print(Text(terminal_text(f"MCP {server}：{error}"))),
                         ))
-                    client = await stack.enter_async_context(AsyncDeepSeekClient(auth, settings.llm, **options))
-                    summary_client = None
+                    client = await stack.enter_async_context(AsyncDeepSeekClient(
+                        auth, settings.llm, **options(journal.request_attempt if journal else None),
+                    ))
+                    summary_settings = settings.llm.model_copy(update={"max_retries": 0})
 
-                    async def summarize(request: CompletionRequest):
-                        nonlocal summary_client
-                        if summary_client is None:
-                            summary_options = {"record_attempt": journal.summary_attempt} if journal else {}
-                            if mcp_secrets:
-                                summary_options["protected_secrets"] = mcp_secrets
-                            summary_settings = settings.llm.model_copy(update={"max_retries": 0})
-                            summary_client = await stack.enter_async_context(
-                                AsyncDeepSeekClient(auth, summary_settings, **summary_options)
-                            )
-                        return await summary_client.complete(request)
+                    def summary_handler(purpose, record):
+                        summary_client = None
+
+                        async def summarize(request: CompletionRequest):
+                            nonlocal summary_client
+                            if summary_client is None:
+                                summary_client = await stack.enter_async_context(AsyncDeepSeekClient(
+                                    auth, summary_settings, purpose=purpose, **options(record),
+                                ))
+                            return await summary_client.complete(request)
+
+                        return summarize
 
                     outputs = ToolOutputManager(
-                        output_directory, cache_directory=journal.directory if journal else None, summarize=summarize,
-                        secrets=(secret, *mcp_secrets), context_window=settings.llm.context_window,
+                        output_directory, cache_directory=journal.directory if journal else None,
+                        summarize=summary_handler("tool_output_summary", journal.summary_attempt if journal else None),
+                        secrets=(secret, *mcp_secrets), context_window=client.context_window,
                         max_output_tokens=settings.llm.max_output_tokens,
                     )
-                    loop = AgentLoop(client, settings.agent, registry, mcp=mcp, output_manager=outputs)
+                    loop = AgentLoop(
+                        client, settings.agent, registry, mcp=mcp, output_manager=outputs,
+                        context_settings=settings.context,
+                        summarize_context=summary_handler(
+                            "context_summary", journal.context_summary_attempt if journal else None,
+                        ),
+                    )
                     final = await loop.run_turn(
                         prompt, state=state, stream=stream, on_text=emit, journal=journal, system=system_message,
                         permission_mode=mode, retry_tool=retry_tool, skip_tool=skip_tool,

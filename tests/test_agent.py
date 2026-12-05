@@ -292,8 +292,8 @@ def test_cli_agent_displays_text_without_tool_payload(monkeypatch, auth, stream)
 
     monkeypatch.setattr(cli, "load_auth", lambda _root: auth)
     monkeypatch.setattr(cli, "load_settings", lambda _root: Settings())
-    monkeypatch.setattr(cli, "AsyncDeepSeekClient", lambda auth, settings: AsyncDeepSeekClient(
-        auth, settings, transport=httpx.MockTransport(respond)
+    monkeypatch.setattr(cli, "AsyncDeepSeekClient", lambda auth, settings, **kwargs: AsyncDeepSeekClient(
+        auth, settings, transport=httpx.MockTransport(respond), **kwargs,
     ))
     options = [] if stream else ["--no-stream"]
     result = CliRunner().invoke(cli.app, ["agent", "compute", "--system", "中文", "--no-session", "--no-mcp", *options])
@@ -338,8 +338,8 @@ def test_cli_workspace_tools_are_selectable_and_return_results(monkeypatch, auth
 
     monkeypatch.setattr(cli, "load_auth", lambda _root: auth)
     monkeypatch.setattr(cli, "load_settings", lambda _root: Settings())
-    monkeypatch.setattr(cli, "AsyncDeepSeekClient", lambda auth, settings: AsyncDeepSeekClient(
-        auth, settings, transport=httpx.MockTransport(respond)
+    monkeypatch.setattr(cli, "AsyncDeepSeekClient", lambda auth, settings, **kwargs: AsyncDeepSeekClient(
+        auth, settings, transport=httpx.MockTransport(respond), **kwargs,
     ))
     with TemporaryDirectory(prefix="smooth-code-cli-workspace-") as directory:
         result = CliRunner().invoke(cli.app, ["agent", "创建笔记并读回确认", "--workspace", directory, "--no-session", "--no-mcp", "--no-stream"])
@@ -366,8 +366,8 @@ def test_cli_permission_mode_overrides_config(monkeypatch, auth, override):
 
     monkeypatch.setattr(cli, "load_auth", lambda _root: auth)
     monkeypatch.setattr(cli, "load_settings", lambda _root: Settings(permissions=PermissionSettings(mode=PermissionMode.PLAN)))
-    monkeypatch.setattr(cli, "AsyncDeepSeekClient", lambda auth, settings: AsyncDeepSeekClient(
-        auth, settings, transport=httpx.MockTransport(respond)
+    monkeypatch.setattr(cli, "AsyncDeepSeekClient", lambda auth, settings, **kwargs: AsyncDeepSeekClient(
+        auth, settings, transport=httpx.MockTransport(respond), **kwargs,
     ))
     with TemporaryDirectory(prefix="smooth-code-cli-permissions-") as directory:
         flags = ["--permission-mode", "trust"] if override else []

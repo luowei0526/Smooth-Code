@@ -9,6 +9,7 @@ from typing import Literal
 from pydantic import BaseModel, ValidationError
 
 from smooth_code.llm.base import AssistantMessage, CompletionResponse, Message, SystemMessage, ToolCall, ToolMessage, UserMessage
+from smooth_code.llm.tokens import TokenEstimate
 from smooth_code.mcp.secrets import redact, variants
 from smooth_code.mcp.versions import ToolVersion
 from smooth_code.security.models import Operation, PermissionMode, ToolAccess
@@ -29,8 +30,11 @@ class Record(BaseModel):
     mcp_tools: dict[str, str] | None = None
 
 
+type RequestKind = Literal["request", "summary_request", "context_summary_request"]
+
+
 class Event(BaseModel):
-    kind: Literal["request", "summary_request", "tool_started", "run_status", "recovery"]
+    kind: RequestKind | Literal["tool_started", "run_status", "recovery", "context"]
     turn: int
     step: int
     call_id: str | None = None
@@ -39,10 +43,18 @@ class Event(BaseModel):
     status: str | None = None
     file: str | None = None
     attempt: int | None = None
+    input_tokens: int | None = None
+    token_count_method: str | None = None
 
 
 def now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _estimate_fields(estimate: TokenEstimate | None) -> dict:
+    if estimate is None:
+        return {}
+    return {"input_tokens": estimate.tokens, "token_count_method": estimate.method}
 
 
 class SessionJournal:
@@ -173,19 +185,27 @@ class SessionJournal:
             "permission_mode": self.permission_mode, "summary_file": "summary.json", "updated_at": now(),
         }))
 
-    def request_attempt(self, body: bytes, attempt: int) -> None:
-        self._record_request(body, attempt, kind="request")
+    def request_attempt(self, body: bytes, attempt: int, estimate: TokenEstimate | None = None) -> None:
+        self._record_request(body, attempt, kind="request", estimate=estimate)
 
-    def summary_attempt(self, body: bytes, attempt: int) -> None:
-        self._record_request(body, attempt, kind="summary_request")
+    def summary_attempt(self, body: bytes, attempt: int, estimate: TokenEstimate | None = None) -> None:
+        self._record_request(body, attempt, kind="summary_request", estimate=estimate)
 
-    def _record_request(self, body: bytes, attempt: int, *, kind: Literal["request", "summary_request"]) -> None:
+    def context_summary_attempt(self, body: bytes, attempt: int, estimate: TokenEstimate) -> None:
+        self._record_request(body, attempt, kind="context_summary_request", estimate=estimate)
+
+    def _record_request(
+        self, body: bytes, attempt: int, *, kind: RequestKind, estimate: TokenEstimate | None,
+    ) -> None:
         self.check_secret(json.loads(body))
         name = f"request_{self._next_request:06d}.json"
         storage.atomic_bytes(self._request_directory / name, body, replace=False)
         self._next_request += 1
-        self._event(kind, file=name, attempt=attempt)
+        self._event(kind, file=name, attempt=attempt, **_estimate_fields(estimate))
         self.snapshot()
+
+    def context_event(self, status: str, estimate: TokenEstimate, *, file: str | None = None) -> None:
+        self._event("context", status=status, file=file, **_estimate_fields(estimate))
 
     def response(self, response: CompletionResponse, *, context: bool,
                  mcp_tools: dict[str, str] | None = None) -> AssistantMessage:

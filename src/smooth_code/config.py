@@ -82,6 +82,12 @@ class AgentSettings(BaseModel):
     turn_timeout_seconds: PositiveSeconds = 180.0
 
 
+class ContextSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True, strict=True)
+
+    compress_threshold_tokens: PositiveInt = 350_000
+
+
 class PermissionSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
@@ -101,6 +107,7 @@ class Settings(BaseModel):
 
     llm: LLMSettings = Field(default_factory=LLMSettings)
     agent: AgentSettings = Field(default_factory=AgentSettings)
+    context: ContextSettings = Field(default_factory=ContextSettings)
     logging: LogSettings = Field(default_factory=LogSettings)
     permissions: PermissionSettings = Field(default_factory=PermissionSettings)
     mcp: MCPSettings = Field(default_factory=MCPSettings)
