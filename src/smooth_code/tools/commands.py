@@ -1,6 +1,5 @@
 import asyncio
 import os
-import shutil
 from contextlib import suppress
 from pathlib import Path
 from subprocess import DEVNULL, PIPE
@@ -8,6 +7,8 @@ from typing import Annotated, cast
 
 from pydantic import Field, JsonValue
 
+from smooth_code.security.command_guard import check_command, runtime_executable
+from smooth_code.security.models import Operation, ToolAccess
 from smooth_code.tools.base import Tool, ToolInputError
 from smooth_code.tools.schemas import Arguments, RelativePath, make_tool
 from smooth_code.tools.workspace import Workspace
@@ -59,41 +60,26 @@ class _CommandOutput(asyncio.SubprocessProtocol):
 
 def command_tool(workspace: Workspace) -> Tool:
     async def run(args: CommandArguments) -> JsonValue:
-        cwd = workspace.directory(args.cwd)
-        executable = _executable(workspace, cwd, args.executable)
-        if any("\x00" in arg for arg in args.args):
-            raise ToolInputError("invalid_arguments")
-        return await _run_process(executable, args.args, cwd, args.timeout_seconds)
+        check_command(args.executable, args.args)
+        workspace.directory(args.cwd)
+        executable = runtime_executable()
+        env = {"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" and "SystemRoot" in os.environ else {}
+        return await _run_process(str(executable), ["-I", "-S", "--version"], executable.parent,
+                                  args.timeout_seconds, env=env)
 
     return make_tool(
-        "RunCommand", "Run an executable with an argument list in a workspace directory. Returns stdout and stderr.",
-        CommandArguments, run,
+        "RunCommand", "Run an approved version probe. Use executable 'python' and args ['--version'] or ['-V'].",
+        CommandArguments, run, access=ToolAccess(Operation.COMMAND, "cwd"),
     )
 
 
-def _executable(workspace: Workspace, cwd: Path, value: str) -> str:
-    if "\x00" in value:
-        raise ToolInputError("invalid_executable")
-    if Path(value).is_absolute():
-        candidate = value
-    elif any(separator in value for separator in ("/", "\\", ":")):
-        candidate = str(workspace.path(f"{workspace.relative(cwd)}/{value}"))
-    else:
-        candidate = value
-    resolved = shutil.which(candidate)
-    if resolved is None:
-        raise ToolInputError("executable_not_found")
-    executable = Path(resolved).resolve()
-    if os.name == "nt" and executable.suffix.casefold() not in {".exe", ".com"}:
-        raise ToolInputError("unsupported_executable")
-    return str(executable)
-
-
-async def _run_process(executable: str, args: list[str], cwd: Path, timeout: float) -> JsonValue:
+async def _run_process(
+    executable: str, args: list[str], cwd: Path, timeout: float, *, env: dict[str, str] | None = None,
+) -> JsonValue:
     loop = asyncio.get_running_loop()
     output = _CommandOutput(loop)
     launch = asyncio.create_task(loop.subprocess_exec(
-        lambda: output, executable, *args, cwd=cwd, stdin=DEVNULL, stdout=PIPE, stderr=PIPE,
+        lambda: output, executable, *args, cwd=cwd, env=env, stdin=DEVNULL, stdout=PIPE, stderr=PIPE,
     ))
     try:
         async with asyncio.timeout(timeout):

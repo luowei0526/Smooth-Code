@@ -4,12 +4,14 @@ from dataclasses import dataclass
 from pydantic import JsonValue
 
 from smooth_code.llm.base import ToolDefinition
+from smooth_code.security.models import ToolAccess
 
 
 @dataclass(frozen=True)
 class Tool:
     definition: ToolDefinition
     run: Callable[[dict[str, JsonValue]], Awaitable[JsonValue]]
+    access: ToolAccess | None = None
 
     @property
     def name(self) -> str:

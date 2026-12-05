@@ -8,11 +8,12 @@ import pytest
 from typer.testing import CliRunner
 
 from smooth_code import cli
-from smooth_code.config import AgentSettings, LLMSettings, Settings
+from smooth_code.config import AgentSettings, LLMSettings, PermissionSettings, Settings
 from smooth_code.core.loop import AgentLoop
 from smooth_code.core.state import TurnState, TurnStatus
 from smooth_code.llm.base import AssistantMessage, SystemMessage, ToolMessage, UserMessage
 from smooth_code.llm.deepseek import AsyncDeepSeekClient
+from smooth_code.security.models import PermissionMode
 from smooth_code.tools.base import Tool
 from smooth_code.tools.calculator import CALCULATOR
 from smooth_code.utils.exceptions import ProtocolError, StepLimitError, TurnTimeoutError
@@ -141,7 +142,7 @@ def test_invalid_batches_stop_before_running_tools(auth, case, error, status):
     async def run():
         async with AsyncDeepSeekClient(auth, LLMSettings(), transport=httpx.MockTransport(respond)) as client:
             settings = AgentSettings(max_steps=1 if case == "limit" else 2)
-            agent = AgentLoop(client, settings, [Tool(CALCULATOR.definition, must_not_run)])
+            agent = AgentLoop(client, settings, [Tool(CALCULATOR.definition, must_not_run, CALCULATOR.access)])
             with pytest.raises(error):
                 await agent.run_turn("计算", state=state, stream=False)
 
@@ -266,7 +267,8 @@ def test_timeout_during_tool_batch_leaves_no_partial_tool_history(auth):
 
     async def run():
         async with AsyncDeepSeekClient(auth, LLMSettings(), transport=httpx.MockTransport(respond)) as client:
-            agent = AgentLoop(client, AgentSettings(turn_timeout_seconds=0.1), [Tool(CALCULATOR.definition, execute)])
+            agent = AgentLoop(client, AgentSettings(turn_timeout_seconds=0.1),
+                              [Tool(CALCULATOR.definition, execute, CALCULATOR.access)])
             with pytest.raises(TurnTimeoutError):
                 await agent.run_turn("计算", state=state, stream=False)
 
@@ -279,7 +281,7 @@ def test_timeout_during_tool_batch_leaves_no_partial_tool_history(auth):
 @pytest.mark.parametrize("stream", [False, True])
 def test_cli_agent_displays_text_without_tool_payload(monkeypatch, auth, stream):
     replies = iter([
-        ({"content": "正在计算", "reasoning_content": "keep private", "tool_calls": [calculator_call("private_id")]},
+        ({"content": "正在计算\x1b[2J", "reasoning_content": "keep private", "tool_calls": [calculator_call("private_id")]},
          "tool_calls"),
         ({"content": "391"}, "stop"),
     ])
@@ -296,7 +298,7 @@ def test_cli_agent_displays_text_without_tool_payload(monkeypatch, auth, stream)
     options = [] if stream else ["--no-stream"]
     result = CliRunner().invoke(cli.app, ["agent", "compute", "--system", "中文", *options])
     assert result.exit_code == 0, result.exception
-    assert result.stdout == ("正在计算\n391\n" if stream else "391\n")
+    assert result.stdout == ("正在计算\\x1b[2J\n391\n" if stream else "391\n")
     assert result.stderr == ""
 
 
@@ -344,3 +346,31 @@ def test_cli_workspace_tools_are_selectable_and_return_results(monkeypatch, auth
         assert result.exit_code == 0, result.exception
         assert result.stdout == "已写入并确认。\n"
         assert (Path(directory) / "note.txt").read_text(encoding="utf-8") == "测试内容"
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_cli_permission_mode_overrides_config(monkeypatch, auth, override):
+    def respond(request):
+        messages = json.loads(request.content)["messages"]
+        if messages[-1]["role"] == "tool":
+            result = json.loads(messages[-1]["content"])
+            assert messages[-1]["tool_call_id"] == "create"
+            if override:
+                assert result["ok"]
+            else:
+                assert result["error"] == "permission_plan_read_only"
+            return answer(request, {"content": "完成。"}, "stop")
+        return answer(request, {"tool_calls": [{
+            "id": "create", "function": {"name": "WriteFile", "arguments": '{"path":"note.txt","content":"text"}'},
+        }]}, "tool_calls")
+
+    monkeypatch.setattr(cli, "load_auth", lambda _root: auth)
+    monkeypatch.setattr(cli, "load_settings", lambda _root: Settings(permissions=PermissionSettings(mode=PermissionMode.PLAN)))
+    monkeypatch.setattr(cli, "AsyncDeepSeekClient", lambda auth, settings: AsyncDeepSeekClient(
+        auth, settings, transport=httpx.MockTransport(respond)
+    ))
+    with TemporaryDirectory(prefix="smooth-code-cli-permissions-") as directory:
+        flags = ["--permission-mode", "trust"] if override else []
+        result = CliRunner().invoke(cli.app, ["agent", "创建笔记", "--workspace", directory, *flags])
+        assert result.exit_code == 0, result.exception
+        assert (Path(directory) / "note.txt").exists() is override

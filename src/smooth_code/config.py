@@ -15,6 +15,7 @@ from pydantic import (
     model_validator,
 )
 
+from smooth_code.security.models import PermissionMode
 from smooth_code.utils.exceptions import ConfigError
 
 NonEmptyString = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -81,12 +82,19 @@ class AgentSettings(BaseModel):
     turn_timeout_seconds: PositiveSeconds = 180.0
 
 
+class PermissionSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    mode: PermissionMode = PermissionMode.DEFAULT
+
+
 class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     llm: LLMSettings = Field(default_factory=LLMSettings)
     agent: AgentSettings = Field(default_factory=AgentSettings)
     logging: LogSettings = Field(default_factory=LogSettings)
+    permissions: PermissionSettings = Field(default_factory=PermissionSettings)
 
 
 def load_auth(project_root: Path) -> AuthSettings:
@@ -106,6 +114,6 @@ def load_settings(project_root: Path) -> Settings:
     except FileNotFoundError:
         return Settings()
     except ValidationError:
-        raise ConfigError("config.toml 配置无效。请检查 LLM、Agent 和日志设置。") from None
+        raise ConfigError("config.toml 配置无效。请检查 LLM、Agent、权限和日志设置。") from None
     except (OSError, ValueError):
         raise ConfigError("无法读取 config.toml。请检查文件编码和 TOML 格式。") from None

@@ -9,6 +9,7 @@ from typing import Annotated, BinaryIO
 
 from pydantic import Field, JsonValue
 
+from smooth_code.security.models import Operation, ToolAccess
 from smooth_code.tools.base import Tool, ToolInputError
 from smooth_code.tools.schemas import Arguments, RelativePath, make_tool
 from smooth_code.tools.workspace import Workspace
@@ -57,19 +58,20 @@ class FileTools:
 
     def tools(self) -> Iterator[Tool]:
         yield make_tool("ReadFile", "Read a page of a UTF-8 workspace file. Line numbers start at 1.",
-                        TextPage, self.read_file)
+                        TextPage, self.read_file, access=ToolAccess(Operation.READ, "path"))
         yield make_tool("WriteFile", "Write UTF-8 text at a workspace path. Set overwrite to replace an existing file.",
-                        WriteFileArguments, self.write_file)
+                        WriteFileArguments, self.write_file,
+                        access=ToolAccess(Operation.CREATE, "path", overwrite_argument="overwrite"))
         yield make_tool("EditFile", "Replace one exact occurrence of old_text in a workspace UTF-8 file.",
-                        EditFileArguments, self.edit_file)
+                        EditFileArguments, self.edit_file, access=ToolAccess(Operation.WRITE, "path"))
         yield make_tool("ListDirectory", "List immediate workspace entries, including their types.",
-                        DirectoryArguments, self.list_directory)
+                        DirectoryArguments, self.list_directory, access=ToolAccess(Operation.READ, "path"))
         yield make_tool("SearchFiles", "Find files using a glob relative to path. ** matches any directory depth.",
-                        FileSearchArguments, self.search_files)
+                        FileSearchArguments, self.search_files, access=ToolAccess(Operation.READ, "path"))
         yield make_tool("SearchText", "Find literal text in workspace files and return matching line numbers.",
-                        TextSearchArguments, self.search_text)
+                        TextSearchArguments, self.search_text, access=ToolAccess(Operation.READ, "path"))
         yield make_tool("ReadToolOutput", "Read a page of a previously stored output by its relative path.",
-                        TextPage, self.read_output)
+                        TextPage, self.read_output, access=ToolAccess(Operation.READ, "path", output_scope=True))
 
     async def read_file(self, args: TextPage) -> JsonValue:
         return await _read_page(self.workspace, args)

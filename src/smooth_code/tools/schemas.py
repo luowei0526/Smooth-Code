@@ -4,6 +4,7 @@ from typing import Annotated
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
 from smooth_code.llm.base import FunctionDefinition, ToolDefinition
+from smooth_code.security.models import ToolAccess
 from smooth_code.tools.base import Tool, ToolInputError
 
 RelativePath = Annotated[str, Field(min_length=1, max_length=4096)]
@@ -18,6 +19,8 @@ def make_tool[Args: Arguments](
     description: str,
     model: type[Args],
     handle: Callable[[Args], Awaitable[JsonValue]],
+    *,
+    access: ToolAccess,
 ) -> Tool:
     async def execute(arguments: dict[str, JsonValue]) -> JsonValue:
         try:
@@ -40,4 +43,5 @@ def make_tool[Args: Arguments](
             name=name, description=description, parameters=model.model_json_schema(),
         )),
         run=execute,
+        access=access,
     )

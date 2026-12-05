@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
 from smooth_code.llm.base import FunctionDefinition, ToolDefinition
+from smooth_code.security.models import Operation, ToolAccess
 from smooth_code.tools.base import Tool, ToolInputError
 
 FiniteNumber = Annotated[float, Field(allow_inf_nan=False)]
@@ -43,4 +44,5 @@ CALCULATOR = Tool(
         parameters=CalculatorArguments.model_json_schema(),
     )),
     run=calculate,
+    access=ToolAccess(Operation.PURE),
 )

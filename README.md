@@ -38,7 +38,7 @@ uv run smooth-code agent --no-stream "计算 17 × 23。"
 uv run smooth-code agent --workspace 'D:\Projects\my-project' '找出 README 中的安装命令。'
 ```
 
-默认工作区为启动目录。设置 `--workspace` 后，Smooth Code 仍从启动目录加载 `config.toml` 和 `auth.json`。文件工具使用工作区相对路径，排除 `auth.json`、`.git` 和虚拟环境等内部路径。
+默认工作区为启动目录。设置 `--workspace` 后，Smooth Code 仍从启动目录加载 `config.toml` 和 `auth.json`。文件工具接受工作区内的相对路径和本机绝对路径。路径检查拒绝越界、`..`、链接别名，以及 `auth.json`、`.git`、授权库和 Python 运行时等受保护位置。
 
 | 工具 | 行为 |
 | --- | --- |
@@ -49,10 +49,28 @@ uv run smooth-code agent --workspace 'D:\Projects\my-project' '找出 README 中
 | `ListDirectory` | 列出直接子项的名称和类型 |
 | `SearchFiles` | 使用相对 glob 查找文件，`**` 可匹配任意目录深度 |
 | `SearchText` | 搜索字面文本，返回路径、行号和匹配预览 |
-| `RunCommand` | 以可执行程序和参数列表启动进程，分别返回 stdout、stderr 和退出码 |
+| `RunCommand` | 执行受审查的 Python 版本查询，返回 stdout、stderr 和退出码 |
 | `ReadToolOutput` | 从调用方注入的输出目录分页读取现有文件。普通 CLI 返回 `output_unavailable` |
 
-目录和搜索工具最多返回 100 项。文件读取每页默认 200 行，最多返回 64 KiB 的完整文本行。`RunCommand` 的 stdout 和 stderr 各保留最多 64 KiB，默认超时 30 秒。在 Windows 上，`executable` 接受 `.exe` 和 `.com` 程序。命令以当前用户身份运行，工作区用于设置启动目录。写入、编辑和命令会实际执行，权限管理安排在下一阶段。
+目录和搜索工具最多返回 100 项。文件读取每页默认 200 行，最多返回 64 KiB 的完整文本行。命令清单接受 `python --version` 和 `python -V`，使用 Smooth Code 当前的解释器。命令检查和路径检查在所有模式下生效。
+
+## 权限模式
+
+```powershell
+uv run smooth-code agent --permission-mode plan '审阅项目结构并给出修改计划。'
+```
+
+`--permission-mode` 覆盖 `config.toml` 中的 `[permissions].mode`。默认是 `default`。
+
+| 模式 | 工具行为 |
+| --- | --- |
+| `default` | 自动允许计算、读取、版本查询及仅创建新文件。覆盖和编辑需要确认 |
+| `plan` | 允许计算、读取和版本查询，拒绝所有写入，包括已有永久授权的写入 |
+| `trust` | 自动允许通过命令和路径检查的操作 |
+
+终端确认显示工具、目标和参数。选择 `a` 允许一次、`p` 永久允许或 `d` 拒绝。较长参数可用 `v` 展开。Windows 上按单键选择，其他终端输入选项后按 Enter。确认等待计入整轮时限，无交互终端时需要确认的调用会被拒绝。
+
+永久授权只匹配同一工作区、工具、操作、目标及参数。规则指纹保存在当前用户的 `SmoothCode/permissions/rules.sqlite3`，Windows 使用 `%LOCALAPPDATA%`，其他平台使用 `$XDG_CONFIG_HOME` 或 `~/.config`。用户可在 Smooth Code 关闭后移除该数据库以清除永久授权。
 
 ## 可选镜像
 
@@ -74,7 +92,7 @@ Remove-Item Env:UV_DEFAULT_INDEX
 
 使用 `AsyncDeepSeekClient` 配合 `AgentLoop.run_turn(prompt, state=TurnState())` 运行 Agent。`TurnState` 记录消息、模型步数和结束状态。流式回调 `on_text(step, text)` 接收正文片段和当前模型步数。需要继续已有上下文时，可以用完整的消息历史初始化一个新的 `TurnState`。
 
-通过 `create_tool_registry(workspace_root, output_directory=...)` 加载内置工具，再将注册表传给 `AgentLoop`。`output_directory` 可省略。用 `register(tool)` 加入自定义工具，用 `unregister(name)` 移除工具。注册表按工具声明的 JSON Schema 校验参数，并保留每次调用的 `tool_call_id`。
+通过 `create_tool_registry(workspace_root, output_directory=...)` 加载内置工具，再将注册表传给 `AgentLoop`。`output_directory` 可省略。用 `register(tool)` 加入自定义工具，用 `unregister(name)` 移除工具。自定义工具提供可信的 `ToolAccess` 声明，指定操作类型及受检查的路径参数。注册表校验 JSON Schema、应用权限决策，并保留每次调用的 `tool_call_id`。远程工具适配器同样需要声明操作范围并使用获准的目标。
 
 ## 测试
 

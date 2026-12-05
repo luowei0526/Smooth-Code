@@ -13,6 +13,8 @@ from smooth_code.core.loop import AgentLoop
 from smooth_code.core.state import TurnState
 from smooth_code.llm.base import CompletionRequest, ContentDelta, Message, SystemMessage, UserMessage
 from smooth_code.llm.deepseek import AsyncDeepSeekClient, DeepSeekClient
+from smooth_code.security.confirmation import TerminalConfirmation, terminal_text
+from smooth_code.security.models import PermissionMode
 from smooth_code.tools.builtin import create_tool_registry
 from smooth_code.utils.exceptions import SmoothCodeError
 from smooth_code.utils.logger import configure_logging
@@ -77,6 +79,7 @@ def agent(
     stream: Annotated[bool, typer.Option("--stream/--no-stream", help="逐段输出模型正文。")] = True,
     system: Annotated[str | None, typer.Option(help="可选的系统消息。")] = None,
     workspace: Annotated[Path | None, typer.Option(help="工具工作区，默认为当前目录。")] = None,
+    permission_mode: Annotated[PermissionMode | None, typer.Option(help="覆盖配置文件中的权限模式。")] = None,
 ) -> None:
     """运行一轮可使用工作区工具的 Agent 任务。"""
     stdout = Console()
@@ -88,7 +91,7 @@ def agent(
         nonlocal last_step, line_open
         if last_step != step and line_open:
             stdout.print()
-        stdout.print(Text(text), end="", soft_wrap=True)
+        stdout.print(Text(terminal_text(text, multiline=True)), end="", soft_wrap=True)
         last_step = step
         line_open = not text.endswith("\n")
 
@@ -98,7 +101,11 @@ def agent(
         configure_logging(settings.logging.level)
         auth = load_auth(project_root)
         state = TurnState(messages=[SystemMessage(content=system)] if system is not None else [])
-        registry = create_tool_registry(workspace or project_root)
+        registry = create_tool_registry(
+            workspace or project_root,
+            permission_mode=permission_mode if permission_mode is not None else settings.permissions.mode,
+            confirm=TerminalConfirmation(stderr, secret=auth.api_key.get_secret_value()),
+        )
 
         async def run() -> None:
             async with AsyncDeepSeekClient(auth, settings.llm) as client:

@@ -7,9 +7,10 @@ from tempfile import TemporaryDirectory
 import pytest
 
 from smooth_code.llm.base import FunctionCall, FunctionDefinition, ToolCall, ToolDefinition
-from smooth_code.tools.base import Tool
+from smooth_code.security.models import Operation, PermissionMode, ToolAccess
+from smooth_code.tools.base import Tool, ToolInputError
 from smooth_code.tools.builtin import create_tool_registry
-from smooth_code.tools.commands import OUTPUT_BYTES
+from smooth_code.tools.commands import OUTPUT_BYTES, _run_process
 from smooth_code.tools.registry import ToolRegistry
 from smooth_code.utils.exceptions import AgentError
 
@@ -51,7 +52,7 @@ def test_registry_validates_the_advertised_schema_and_keeps_it_stable():
             "$defs": {"word": {"type": "string", "minLength": 2}},
         },
     ))
-    tool = Tool(definition, echo)
+    tool = Tool(definition, echo, ToolAccess(Operation.PURE))
     registry = ToolRegistry()
     assert invoke(registry, "echo", word="ok")["error"] == "unknown_tool"
     registry.register(tool)
@@ -81,7 +82,8 @@ def test_registry_handles_invalid_schemas_and_handler_failures():
         return {"result": object()}
 
     def tool(name, handler, schema=None):
-        return Tool(ToolDefinition(function=FunctionDefinition(name=name, parameters=schema)), handler)
+        return Tool(ToolDefinition(function=FunctionDefinition(name=name, parameters=schema)),
+                    handler, ToolAccess(Operation.PURE))
 
     registry = ToolRegistry([tool("fail", fail), tool("non_json", non_json)])
     with pytest.raises(AgentError, match="Schema 无效"):
@@ -92,7 +94,7 @@ def test_registry_handles_invalid_schemas_and_handler_failures():
 
 
 def test_file_writes_edits_and_text_pages(workspace_dir):
-    registry = create_tool_registry(workspace_dir)
+    registry = create_tool_registry(workspace_dir, permission_mode=PermissionMode.TRUST)
     path = workspace_dir / "notes.txt"
     contents = "首行\r\nold\r\nend\r\n"
     assert invoke(registry, "WriteFile", path=path.name, content=contents)["ok"]
@@ -137,7 +139,7 @@ def test_file_search_sorting_and_path_exclusions(workspace_dir):
     assert invoke(registry, "ReadFile", path="auth.json")["error"] == "excluded_path"
     assert invoke(registry, "SearchText", path="b.bin", query="needle")["error"] == "invalid_text_encoding"
     assert invoke(registry, "SearchFiles", pattern="../*")["error"] == "invalid_pattern"
-    for invalid in ("../outside", "a/../a.txt", "C:foo", "a.txt:alternate", "a.txt.", "/outside"):
+    for invalid in ("../outside", "a/../a.txt", "C:foo", "a.txt:alternate", "a.txt."):
         assert invoke(registry, "ReadFile", path=invalid)["error"] == "invalid_path"
 
 
@@ -186,14 +188,11 @@ def test_read_tool_output_uses_the_injected_directory(workspace_dir):
 
 
 def test_local_command_argv_cwd_and_truncation(workspace_dir):
-    registry = create_tool_registry(workspace_dir)
     (workspace_dir / "nested").mkdir()
-    outcome = invoke(registry, "RunCommand", executable=sys.executable, cwd="nested", args=[
+    result = asyncio.run(_run_process(sys.executable, [
         "-c", "import json, os, sys; print(json.dumps([os.path.basename(os.getcwd()), sys.argv[1:]])); "
         "sys.stderr.write('x' * 70000)", "two words", "a & b", "", 'quotes"inside',
-    ])
-    assert outcome["ok"], outcome
-    result = outcome["result"]
+    ], workspace_dir / "nested", 10))
     assert json.loads(result["stdout"]) == ["nested", ["two words", "a & b", "", 'quotes"inside']]
     assert result["exit_code"] == 0
     assert result["stdout_truncated"] is False
@@ -202,17 +201,14 @@ def test_local_command_argv_cwd_and_truncation(workspace_dir):
 
 
 def test_local_command_failure_and_timeout(workspace_dir):
-    registry = create_tool_registry(workspace_dir)
-    result = invoke(registry, "RunCommand", executable=sys.executable, args=[
-        "-c", "import sys; print('failed', file=sys.stderr); sys.exit(7)",
-    ])
-    assert result["error"] == "command_failed"
-    assert result["result"]["exit_code"] == 7
-    assert result["result"]["stderr"].strip() == "failed"
-    timed_out = invoke(registry, "RunCommand", executable=sys.executable, timeout_seconds=0.2,
-                       args=["-c", "import time; time.sleep(30)"])
-    assert timed_out["error"] == "command_timeout"
-    assert timed_out["result"]["exit_code"] is not None
+    with pytest.raises(ToolInputError, match="command_failed") as failed:
+        asyncio.run(_run_process(sys.executable, ["-c", "import sys; print('failed', file=sys.stderr); sys.exit(7)"],
+                                 workspace_dir, 10))
+    assert failed.value.result["exit_code"] == 7
+    assert failed.value.result["stderr"].strip() == "failed"
+    with pytest.raises(ToolInputError, match="command_timeout") as timed_out:
+        asyncio.run(_run_process(sys.executable, ["-c", "import time; time.sleep(30)"], workspace_dir, 0.2))
+    assert timed_out.value.result["exit_code"] is not None
 
 
 def test_cancelled_command_closes_the_process_transport(workspace_dir, monkeypatch):
@@ -229,9 +225,8 @@ def test_cancelled_command_closes_the_process_transport(workspace_dir, monkeypat
             started.set()
 
         monkeypatch.setattr(commands._CommandOutput, "connection_made", remember)
-        registry = create_tool_registry(workspace_dir)
-        task = asyncio.create_task(dispatch(registry, "RunCommand", executable=sys.executable,
-                                            args=["-c", "import time; time.sleep(30)"]))
+        task = asyncio.create_task(_run_process(sys.executable, ["-c", "import time; time.sleep(30)"],
+                                                workspace_dir, 10))
         await asyncio.wait_for(started.wait(), timeout=5)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):

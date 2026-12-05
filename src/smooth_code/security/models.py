@@ -1,0 +1,43 @@
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+
+from pydantic import JsonValue
+
+
+class PermissionMode(StrEnum):
+    DEFAULT = "default"
+    PLAN = "plan"
+    TRUST = "trust"
+
+
+class Operation(StrEnum):
+    PURE = "pure"
+    READ = "read"
+    CREATE = "create"
+    WRITE = "write"
+    COMMAND = "command"
+
+
+class Approval(StrEnum):
+    ONCE = "once"
+    ALWAYS = "always"
+    DENY = "deny"
+
+
+@dataclass(frozen=True)
+class ToolAccess:
+    operation: Operation
+    path_argument: str | None = None
+    output_scope: bool = False
+    source: str = "local"
+    overwrite_argument: str | None = None
+
+
+@dataclass(frozen=True)
+class ApprovalRequest:
+    tool: str
+    source: str
+    operation: Operation
+    target: Path | None
+    arguments: dict[str, JsonValue]

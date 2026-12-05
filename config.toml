@@ -11,5 +11,8 @@ retry_max_delay = 30.0
 max_steps = 8
 turn_timeout_seconds = 180.0
 
+[permissions]
+mode = "default"
+
 [logging]
 level = "WARNING"

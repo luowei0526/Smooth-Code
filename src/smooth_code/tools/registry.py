@@ -1,5 +1,6 @@
 import json
 from collections.abc import Iterable
+from copy import deepcopy
 from dataclasses import dataclass
 
 from jsonschema import Draft202012Validator
@@ -8,6 +9,7 @@ from jsonschema.exceptions import ValidationError as SchemaValidationError
 from pydantic import JsonValue
 
 from smooth_code.llm.base import ToolCall, ToolDefinition, ToolMessage
+from smooth_code.security.permission_manager import PermissionManager
 from smooth_code.tools.base import Tool, ToolInputError
 from smooth_code.utils.exceptions import AgentError, ProtocolError
 
@@ -19,8 +21,9 @@ class _Registration:
 
 
 class ToolRegistry:
-    def __init__(self, tools: Iterable[Tool] = ()) -> None:
+    def __init__(self, tools: Iterable[Tool] = (), *, permissions: PermissionManager | None = None) -> None:
         self._entries: dict[str, _Registration] = {}
+        self._permissions = permissions if permissions is not None else PermissionManager()
         for tool in tools:
             self.register(tool)
 
@@ -30,7 +33,7 @@ class ToolRegistry:
         definition = tool.definition.model_copy(deep=True)
         if definition.function.parameters is None:
             definition.function.parameters = tool.parameters
-        registered = Tool(definition, tool.run)
+        registered = Tool(definition, tool.run, tool.access)
         try:
             Draft202012Validator.check_schema(registered.parameters)
         except SchemaError:
@@ -44,7 +47,7 @@ class ToolRegistry:
         entry = self._entries.get(name)
         if entry is None:
             return None
-        return Tool(entry.tool.definition.model_copy(deep=True), entry.tool.run)
+        return Tool(entry.tool.definition.model_copy(deep=True), entry.tool.run, entry.tool.access)
 
     def definitions(self) -> list[ToolDefinition]:
         return [entry.tool.definition.model_copy(deep=True) for entry in self._entries.values()]
@@ -56,6 +59,9 @@ class ToolRegistry:
         else:
             try:
                 arguments = call.function.parse_arguments()
+                for name, field in entry.tool.parameters.get("properties", {}).items():
+                    if isinstance(field, dict) and "default" in field and name not in arguments:
+                        arguments[name] = deepcopy(field["default"])
                 # json.loads can turn an overflowing exponent into infinity.
                 json.dumps(arguments, allow_nan=False)
                 entry.validator.validate(arguments)
@@ -65,7 +71,8 @@ class ToolRegistry:
                 content = _failure("tool_validation_failed")
             else:
                 try:
-                    value = await entry.tool.execute(arguments)
+                    effective = await self._permissions.authorize(entry.tool.name, entry.tool.access, arguments)
+                    value = await entry.tool.execute(effective)
                 except ToolInputError as error:
                     content = _failure(error.code, error.result)
                 except Exception:

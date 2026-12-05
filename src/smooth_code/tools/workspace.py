@@ -1,5 +1,6 @@
 import asyncio
 import os
+import stat
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path, PureWindowsPath
 
@@ -10,30 +11,41 @@ _INTERNAL_NAMES = frozenset({"auth.json", ".git", ".venv", ".pytest_cache", "__p
 
 
 class Workspace:
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, protected: tuple[Path, ...] = ()) -> None:
         try:
             self.root = root.resolve(strict=True)
         except (OSError, RuntimeError, ValueError):
             raise AgentError("工作区目录不可访问。") from None
         if not self.root.is_dir():
             raise AgentError("工作区必须是目录。")
+        self._protected = tuple(location for path in protected for location in (path.absolute(), path.resolve()))
 
     def path(self, value: str) -> Path:
         windows_path = PureWindowsPath(value)
-        if windows_path.anchor or "\x00" in value:
+        native = Path(value)
+        if "\x00" in value or value.startswith(("//", "\\\\")):
             raise ToolInputError("invalid_path")
-        for part in windows_path.parts:
+        if windows_path.anchor and not native.is_absolute():
+            raise ToolInputError("invalid_path")
+        parts = native.parts[1:] if native.is_absolute() else windows_path.parts
+        for part in parts:
             if part == ".." or ":" in part or part.rstrip(" .") != part or PureWindowsPath(part).is_reserved():
                 raise ToolInputError("invalid_path")
-        self._check_names(windows_path.parts)
+        candidate = native if native.is_absolute() else self.root.joinpath(*parts)
+        if not candidate.is_relative_to(self.root):
+            raise ToolInputError("path_outside_workspace")
+        self._check_exclusions(candidate)
 
         try:
-            resolved = self.root.joinpath(*windows_path.parts).resolve()
+            resolved = candidate.resolve()
         except (OSError, RuntimeError, ValueError):
             raise ToolInputError("invalid_path") from None
         if not resolved.is_relative_to(self.root):
             raise ToolInputError("path_outside_workspace")
-        self._check_names(resolved.relative_to(self.root).parts)
+        self._check_exclusions(resolved)
+        self._check_links(candidate)
+        if resolved != candidate:
+            self._check_links(resolved)
         return resolved
 
     def directory(self, value: str) -> Path:
@@ -51,11 +63,43 @@ class Workspace:
     def relative(self, path: Path) -> str:
         return path.relative_to(self.root).as_posix()
 
-    def _check_names(self, parts: tuple[str, ...]) -> None:
-        if any(part.casefold() in _INTERNAL_NAMES for part in parts):
+    def _check_exclusions(self, path: Path) -> None:
+        if any(part.casefold() in _INTERNAL_NAMES for part in path.relative_to(self.root).parts):
+            raise ToolInputError("excluded_path")
+        if any(path.is_relative_to(protected) for protected in self._protected):
             raise ToolInputError("excluded_path")
 
+    def _check_links(self, path: Path) -> None:
+        current = self.root
+        for part in path.relative_to(self.root).parts:
+            current /= part
+            try:
+                info = current.lstat()
+            except FileNotFoundError:
+                return
+            is_reparse = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            if is_reparse or stat.S_ISLNK(info.st_mode) or (stat.S_ISREG(info.st_mode) and info.st_nlink > 1):
+                raise ToolInputError("path_link_blocked")
+
+    def snapshot(self, path: Path) -> tuple[tuple[int, ...], ...]:
+        """Compare the checked target and its parent chain across an approval wait."""
+        current = self.root
+        records = []
+        for part in (".", *path.relative_to(self.root).parts):
+            current /= part
+            try:
+                info = current.lstat()
+            except FileNotFoundError:
+                records.append(())
+                continue
+            identity = (info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode))
+            if stat.S_ISREG(info.st_mode):
+                identity += (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            records.append(identity)
+        return tuple(records)
+
     async def entries(self, directory: Path) -> list[tuple[Path, str]]:
+        directory = self.directory(str(directory))
         entries = []
         with os.scandir(directory) as scan:
             for index, entry in enumerate(scan):
@@ -64,9 +108,7 @@ class Workspace:
                 path = Path(entry.path)
                 try:
                     self.path(self.relative(path))
-                    if entry.is_symlink() or path.is_junction():
-                        kind = "link"
-                    elif entry.is_dir(follow_symlinks=False):
+                    if entry.is_dir(follow_symlinks=False):
                         kind = "directory"
                     elif entry.is_file(follow_symlinks=False):
                         kind = "file"
@@ -78,6 +120,7 @@ class Workspace:
         return entries
 
     async def files(self, root: Path) -> AsyncIterator[Path]:
+        root = self.path(str(root))
         if root.is_file():
             yield root
             return
@@ -96,9 +139,13 @@ class Workspace:
                 continue
             path, kind = entry
             if kind == "file":
-                yield path
+                try:
+                    safe_path = self.file(str(path))
+                except (ToolInputError, OSError):
+                    continue
+                yield safe_path
             elif kind == "directory":
                 try:
                     stack.append(await ordered_entries(path))
-                except (FileNotFoundError, PermissionError):
+                except (ToolInputError, FileNotFoundError, PermissionError):
                     continue
