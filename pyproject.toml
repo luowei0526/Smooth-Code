@@ -1,0 +1,26 @@
+[project]
+name = "smooth-code"
+version = "0.1.0"
+description = "Smooth Code terminal client for DeepSeek"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "click>=8.1,<9",
+    "httpx>=0.28,<1",
+    "pydantic>=2.10,<3",
+    "rich>=13,<16",
+    "typer>=0.15,<1",
+]
+
+[project.scripts]
+smooth-code = "smooth_code.cli:main"
+
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = ["pytest>=8.3,<10"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
