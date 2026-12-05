@@ -22,6 +22,7 @@ from smooth_code.memory.store import Scope
 from smooth_code.security.confirmation import TerminalConfirmation, terminal_text
 from smooth_code.security.models import PermissionMode
 from smooth_code.sessions.manager import SessionManager
+from smooth_code.teams.cli import team_commands
 from smooth_code.tools.builtin import create_tool_registry
 from smooth_code.tools.output_manager import ToolOutputManager
 from smooth_code.utils.exceptions import MemoryStoreError, SessionError, SmoothCodeError
@@ -32,6 +33,7 @@ sessions = typer.Typer(no_args_is_help=True, help="管理当前工作区的会�
 memory_commands = typer.Typer(no_args_is_help=True, help="查看和清理长期记忆。")
 app.add_typer(sessions, name="session")
 app.add_typer(memory_commands, name="memory")
+app.add_typer(team_commands, name="team")
 
 WorkspaceOption = Annotated[Path | None, typer.Option(help="工具工作区，默认为当前目录。")]
 ModeOption = Annotated[PermissionMode | None, typer.Option(help="覆盖权限模式。")]

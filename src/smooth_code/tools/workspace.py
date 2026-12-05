@@ -8,7 +8,7 @@ from smooth_code.security.rules import user_config_directory
 from smooth_code.tools.base import ToolInputError
 from smooth_code.utils.exceptions import AgentError
 
-_INTERNAL_NAMES = frozenset({"auth.json", ".git", ".venv", ".pytest_cache", "__pycache__"})
+_INTERNAL_NAMES = frozenset({"auth.json", ".git", ".venv", ".pytest_cache", "__pycache__", ".smooth-code-worktrees"})
 
 
 class Workspace:

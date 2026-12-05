@@ -149,6 +149,28 @@ uv run smooth-code memory clear --scope user
 
 新会话的首个请求只收到 MCP 工具目录和 `LoadMCP`。已审核工具经 `LoadMCP` 注册后，下一次模型请求才收到它的完整参数 Schema。已有会话重新打开时会按在线定义版本恢复已加载项。MCP 工具调用与内置工具走相同的权限和会话记录流程。
 
+## Agent Teams
+
+团队任务从当前工作区的已提交分支启动。配好常规 DeepSeek 配置后，显式调用团队命令并提供测试程序及参数的 JSON 数组。
+
+```powershell
+uv run smooth-code team run "实现并测试两个独立模块" --test-command-json '["uv","run","--locked","pytest","-q"]'
+uv run smooth-code team status <team-id>
+uv run smooth-code team cleanup <team-id>
+```
+
+Windows PowerShell 5.1 需要保留 JSON 参数中的引号。
+
+```powershell
+uv run smooth-code team run "实现并测试两个独立模块" --test-command-json '[\"uv\",\"run\",\"--locked\",\"pytest\",\"-q\"]'
+```
+
+主 Agent 会展示整体方案、任务图、验收标准和整合顺序。确认后才创建团队。仓库需要有干净的工作区，Plan 权限模式只展示计划。每个成员负责一个任务，最多同时运行三个成员。成员各自使用独立的 Git 分支、工作树和会话，使用本地文件工具，按依赖顺序获取已审查的变更。
+
+团队资源位于仓库旁的 `.smooth-code-worktrees/`。最终交付独立的整合分支和提交。最终测试运行前会再次展示提交、变更范围和完整命令。确认后，命令会在该提交的独立测试检出中以当前用户权限运行，传给子进程的环境变量经过筛选。测试修复产生新提交后，重跑前需要再次确认。
+
+`team status` 可查看计划、任务进度、整合提交和测试日志路径。失败或中断时保留现场。清理需要确认，只移除干净且身份匹配的工作树。通过验收后可加 `--delete-task-branches` 清理已合入的任务分支。整合分支和审计记录仍可查阅。
+
 ## 可选镜像
 
 如果默认 PyPI 下载较慢，可以临时设置 `UV_DEFAULT_INDEX`。uv 会根据镜像重新解析并更新本地锁文件。共享的 `uv.lock` 使用默认 PyPI，提交前请恢复默认源并重新锁定。

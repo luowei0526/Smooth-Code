@@ -38,3 +38,7 @@ class SessionError(SmoothCodeError):
 
 class MemoryStoreError(SmoothCodeError):
     pass
+
+
+class TeamError(SmoothCodeError):
+    pass
