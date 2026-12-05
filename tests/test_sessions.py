@@ -26,8 +26,9 @@ from smooth_code.utils.exceptions import SessionError
 
 
 @pytest.fixture
-def manager():
-    with TemporaryDirectory(prefix="smooth-code-sessions-") as directory:
+def manager(monkeypatch):
+    with TemporaryDirectory(prefix="smooth-code-sessions-") as directory, monkeypatch.context() as patch:
+        patch.chdir(directory)
         yield SessionManager(Path(directory))
 
 

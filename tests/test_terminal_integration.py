@@ -175,7 +175,7 @@ def test_parallel_recovery_reuses_fast_result_after_cancellation(workspace, auth
     assert manager.status(identifier)["metrics"]["tool_cancelled"] == 1
 
 
-def test_shell_switches_sessions_and_only_overrides_new_turn_permissions(workspace, monkeypatch):
+def test_shell_switches_sessions_and_only_overrides_new_turn_permissions(workspace, monkeypatch, agent_project):
     calls = []
 
     def agent(prompt, stream, system, path, mode, identifier, **options):
@@ -185,8 +185,10 @@ def test_shell_switches_sessions_and_only_overrides_new_turn_permissions(workspa
 
     monkeypatch.setattr(cli, "_agent", agent)
     monkeypatch.setattr(cli, "load_settings", lambda _: Settings())
-    manager = SessionManager(workspace)
+    manager = SessionManager(workspace, storage_project=agent_project)
     another = manager.create()
+    default_workspace = SessionManager(agent_project)
+    local_session = default_workspace.create()
     lines = ["/permission plan", "first", "interrupted", "/status", f"/use {another}",
              "/permission trust", "/resume --skip-tool call123", "second", "/exit"]
     result = CliRunner().invoke(cli.app, ["shell", "--workspace", str(workspace)], input="\n".join(lines) + "\n")
@@ -195,11 +197,14 @@ def test_shell_switches_sessions_and_only_overrides_new_turn_permissions(workspa
     assert first[:2] == ("first", PermissionMode.PLAN)
     assert first[2] == interrupted[2] != another
     assert resumed[:3] == (None, None, another) and resumed[3]["skip_tool"] == "call123"
+    assert not (workspace / "data" / "sessions").exists()
+    assert {row["id"] for row in manager.list()} == {another, calls[0][2]}
+    assert [row["id"] for row in default_workspace.list()] == [local_session]
     assert second[:3] == ("second", PermissionMode.TRUST, another)
     assert '"metrics": null' in result.stdout
 
 
-def test_shell_streams_answer_and_shows_only_safe_tool_progress(workspace, auth, monkeypatch):
+def test_shell_streams_answer_and_shows_only_safe_tool_progress(workspace, auth, monkeypatch, agent_project):
     tool_name = "calculator"
     arguments = json.dumps({"operation": "multiply", "a": 17, "b": 23})
     turn = 0
@@ -234,8 +239,8 @@ def test_shell_streams_answer_and_shows_only_safe_tool_progress(workspace, auth,
     assert arguments not in result.stderr and "calculator" not in result.stdout
 
 
-def test_manual_compaction_overrides_threshold_without_appending_a_turn(workspace, auth, monkeypatch):
-    manager = SessionManager(workspace)
+def test_manual_compaction_overrides_threshold_without_appending_a_turn(workspace, auth, monkeypatch, agent_project):
+    manager = SessionManager(workspace, storage_project=agent_project)
     identifier = manager.create()
     with manager.open(identifier, writable=True) as journal:
         for turn in range(6):

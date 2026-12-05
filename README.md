@@ -63,7 +63,7 @@ uv run smooth-code session export $id --output conversation.jsonl
 uv run smooth-code session delete $id
 ```
 
-会话存放在工作区的 `data/sessions/`，由 Git 忽略。目录包含原始消息、每次 DeepSeek 请求正文、运行事件、进度和工具结果。`ReadToolOutput` 使用当前会话独立的输出目录，普通文件工具无法访问会话存储。`summary.json` 保存已提交的结构化摘要及原始历史覆盖范围。
+会话存放在 Smooth Code 启动目录的 `data/sessions/`，由 Git 忽略。Windows 启动器从 Smooth Code 仓库启动，因此在其他项目中运行时也使用仓库里的会话目录。会话按工作区隔离。旧版在外部工作区创建的会话文件保留在原位置。会话目录包含原始消息、每次 DeepSeek 请求正文、运行事件、进度和工具结果。`ReadToolOutput` 使用当前会话独立的输出目录，普通文件工具无法访问会话存储。`summary.json` 保存已提交的结构化摘要及原始历史覆盖范围。
 
 中断后运行 `uv run smooth-code session resume $id`。恢复会沿用已提交的工具结果。工具已开始写入或执行命令但结果未知时，先核查工作区，再用 `--retry-tool <调用ID>` 经权限检查重试，或用 `--skip-tool <调用ID>` 将结果标记为未知并继续。恢复继承该轮权限模式，可用 `--permission-mode` 覆盖。同一会话一次只允许一个进程操作。
 

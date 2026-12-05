@@ -17,14 +17,15 @@ _ID = re.compile(r"session_[0-9a-f]{32}")
 
 
 class SessionManager:
-    def __init__(self, workspace: Path) -> None:
+    def __init__(self, workspace: Path, *, storage_project: Path | None = None) -> None:
         try:
             self.workspace = workspace.resolve(strict=True)
         except (OSError, RuntimeError, ValueError):
             raise SessionError("会话工作区不可访问。") from None
         if not self.workspace.is_dir():
             raise SessionError("会话工作区必须是目录。")
-        self.root = self.workspace / "data" / "sessions"
+        project = self.workspace if storage_project is None else storage_project.resolve(strict=True)
+        self.root = project / "data" / "sessions"
 
     def create(self) -> str:
         with _storage_errors():

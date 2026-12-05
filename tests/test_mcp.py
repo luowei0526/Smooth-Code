@@ -105,7 +105,7 @@ def completion(content=None, tools=()):
     ]})
 
 
-def test_cli_progressive_loading_blocks_same_batch_and_records_actual_requests(workspace, auth, monkeypatch):
+def test_cli_progressive_loading_blocks_same_batch_and_records_actual_requests(workspace, auth, monkeypatch, agent_project):
     secret = "fixture-github-pat-for-mcp"
     monkeypatch.setenv("GITHUB_PERSONAL_ACCESS_TOKEN", secret)
     github = FakeServer(remote("get_me", "Your GitHub identity"), remote("create_issue"), reply=f"profile {secret}")
@@ -147,7 +147,7 @@ def test_cli_progressive_loading_blocks_same_batch_and_records_actual_requests(w
     assert github.pages == [None, "next"]
     assert github.calls == [("get_me", {})] and github.closed == 1
     identifier = re.search(r"session_[a-f0-9]{32}", result.stderr)[0]
-    directory = workspace / "data" / "sessions" / identifier
+    directory = Path.cwd() / "data" / "sessions" / identifier
     assert json.loads((directory / "mcp_tools.json").read_bytes())[alias]["server_version"] == "1"
     assert "MCP 工具目录" not in (directory / "transcript.jsonl").read_text(encoding="utf-8")
     for file in directory.rglob("*"):
@@ -340,11 +340,11 @@ def test_sdk_http_transport_performs_handshake_with_endpoint_credentials(monkeyp
     assert seen == ["initialize", "notifications/initialized", "tools/list", "tools/call"]
 
 
-def test_resume_does_not_call_changed_mcp_definition(workspace, auth, monkeypatch):
+def test_resume_does_not_call_changed_mcp_definition(workspace, auth, monkeypatch, agent_project):
     github = FakeServer(remote("get_me"))
     _, spec, connect = fakes({"github": github})
     alias = alias_for("github", "get_me")
-    sessions = SessionManager(workspace)
+    sessions = SessionManager(workspace, storage_project=agent_project)
     identifier = sessions.create()
     provider_requests = []
 

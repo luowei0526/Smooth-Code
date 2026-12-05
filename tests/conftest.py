@@ -1,4 +1,5 @@
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -12,6 +13,14 @@ def auth() -> AuthSettings:
     return AuthSettings(
         provider="deepseek", base_url="https://api.deepseek.com", api_key=FAKE_KEY, model="deepseek-flash"
     )
+
+
+@pytest.fixture
+def agent_project(monkeypatch):
+    with TemporaryDirectory(prefix="smooth-code-agent-project-") as directory, monkeypatch.context() as patch:
+        project = Path(directory)
+        patch.chdir(project)
+        yield project
 
 
 def pytest_addoption(parser):

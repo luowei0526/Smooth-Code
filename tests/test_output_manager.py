@@ -171,7 +171,7 @@ def large_tool(name, executions):
                 run, ToolAccess(Operation.PURE))
 
 
-def test_cli_summary_audit_and_ephemeral_reader_cleanup(workspace, auth, monkeypatch):
+def test_cli_summary_audit_and_ephemeral_reader_cleanup(workspace, auth, monkeypatch, agent_project):
     provider_requests = []
     executed = []
     paths = []
@@ -223,7 +223,7 @@ def test_cli_summary_audit_and_ephemeral_reader_cleanup(workspace, auth, monkeyp
         "request", "summary_request", "request", "request",
     ]
     assert json.loads((directory / "state.json").read_bytes())["model_steps"] == 3
-    metrics = SessionManager(workspace).status(directory.name)["metrics"]
+    metrics = SessionManager(workspace, storage_project=agent_project).status(directory.name)["metrics"]
     assert metrics["output_archives"] == 1 and metrics["llm_attempts"] == 4
 
 

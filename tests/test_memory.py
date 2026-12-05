@@ -79,9 +79,9 @@ def _run(project, prompt, *args):
                                         "--no-mcp", "--no-stream", *args])
 
 
-def _session(result, project):
+def _session(result):
     identifier = re.search(r"session_[a-f0-9]{32}", result.stderr)[0]
-    return project / "data" / "sessions" / identifier
+    return Path.cwd() / "data" / "sessions" / identifier
 
 
 def _names(payload):
@@ -134,13 +134,13 @@ def test_memory_extracts_recalls_deduplicates_and_isolates_projects(homes, auth,
     _mock(monkeypatch, auth, provider, settings)
     original = _run(one, task, "--system", "原始系统提示")
     assert original.exit_code == 0, (original.exception, original.stderr)
-    directory = _session(original, one)
+    directory = _session(original)
     user = MemoryStore(user_dir, Scope.USER).load().entries[0]
     assert user.source.session_id == directory.name and user.source.message_id == "message_2"
     audit = list(storage.read_lines(directory / "events.jsonl"))
     memory_events = [row for row in audit if row["kind"] == "memory_update_request"]
     assert len(memory_events) == 1 and memory_events[0]["input_tokens"] > 0
-    assert SessionManager(one).status(directory.name)["metrics"]["memory_updates"] == 1
+    assert SessionManager(one, storage_project=Path.cwd()).status(directory.name)["metrics"]["memory_updates"] == 1
     assert [row["message"]["role"] for row in storage.read_lines(directory / "transcript.jsonl")] == [
         "system", "user", "assistant",
     ]
@@ -152,7 +152,7 @@ def test_memory_extracts_recalls_deduplicates_and_isolates_projects(homes, auth,
     duplicate = _run(one, task)
     assert duplicate.exit_code == 0, (duplicate.exception, duplicate.stderr)
     assert project_file.read_bytes() == original_bytes
-    assert SessionManager(one).status(_session(duplicate, one).name)["metrics"]["memory_updates"] == 0
+    assert SessionManager(one, storage_project=Path.cwd()).status(_session(duplicate).name)["metrics"]["memory_updates"] == 0
     assert len(analyses) == 2
 
     project, task = two, "在另一个项目查询"
@@ -198,7 +198,7 @@ def test_memory_updates_same_id_deletes_and_supports_offline_commands(homes, aut
     assert response.exit_code == 0, response.exception
     entry, = store.load().entries
     assert entry.id == identifier and entry.text == "使用 rye"
-    assert entry.source.session_id == _session(response, one).name
+    assert entry.source.session_id == _session(response).name
     assert MemoryManager(one).show(Scope.PROJECT) == ()
 
     def unexpected_auth(_):
@@ -249,7 +249,7 @@ def test_memory_analysis_failures_preserve_success_and_skip_unsafe_updates(homes
     assert result.exit_code == 0 and result.stdout == "已完成\n"
     assert len(calls) == 1
     assert not (user_dir / "memory.md").exists()
-    directory = _session(result, project)
+    directory = _session(result)
     assert storage.read_json(directory / "state.json")["status"] == "succeeded"
     audit = [row for row in storage.read_lines(directory / "events.jsonl") if row["kind"] == "memory_update_request"]
     assert len(audit) == 1 and credential.encode() not in (directory / "requests" / audit[0]["file"]).read_bytes()
@@ -299,7 +299,7 @@ def test_memory_write_failure_preserves_previous_file_and_turn_success(homes, au
     result = _run(project, "今后默认使用 rye")
     assert result.exit_code == 0 and result.stdout == "结果已保存\n"
     assert store.path.read_bytes() == before
-    assert storage.read_json(_session(result, project) / "state.json")["status"] == "succeeded"
+    assert storage.read_json(_session(result) / "state.json")["status"] == "succeeded"
 
 
 def test_memory_store_rejects_linked_files_and_general_tools_block_access(homes):

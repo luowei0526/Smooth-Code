@@ -130,6 +130,10 @@ def resume_session(
     _agent(None, stream, None, workspace, permission_mode, identifier, retry_tool=retry_tool, skip_tool=skip_tool, no_mcp=no_mcp)
 
 
+def _session_manager(workspace: Path | None, project: Path) -> SessionManager:
+    return SessionManager(workspace or project, storage_project=project)
+
+
 def _agent(
     prompt: str | None, stream: bool, system: str | None, workspace: Path | None,
     permission_mode: PermissionMode | None, session_id: str | None, *, no_session: bool = False,
@@ -177,7 +181,7 @@ def _agent(
         if no_session:
             store = nullcontext(None)
         else:
-            manager = SessionManager(workspace)
+            manager = _session_manager(workspace, project_root)
             session_id = session_id if session_id is not None else manager.create()
             store = manager.open(session_id, secret=secret, secrets=mcp_secrets, writable=True)
 
@@ -312,21 +316,21 @@ def clear_memory(
 def new_session(workspace: WorkspaceOption = None) -> None:
     """创建一个空会话并输出 ID。"""
     with _cli_errors():
-        typer.echo(SessionManager(workspace or Path.cwd()).create())
+        typer.echo(_session_manager(workspace, Path.cwd()).create())
 
 
 @sessions.command("list")
 def list_sessions(workspace: WorkspaceOption = None) -> None:
     """列出工作区内的会话。"""
     with _cli_errors():
-        for entry in SessionManager(workspace or Path.cwd()).list():
+        for entry in _session_manager(workspace, Path.cwd()).list():
             typer.echo(f'{entry["id"]}\t{entry["status"]}\t{entry["created_at"]}')
 
 
 @sessions.command("show")
 def show_session(identifier: str, workspace: WorkspaceOption = None) -> None:
     """显示会话的原始消息记录。"""
-    with _cli_errors(), SessionManager(workspace or Path.cwd()).open(identifier) as journal:
+    with _cli_errors(), _session_manager(workspace, Path.cwd()).open(identifier) as journal:
         for row in journal.records:
             typer.echo(terminal_text(row.model_dump_json(exclude_none=True)))
 
@@ -335,7 +339,7 @@ def show_session(identifier: str, workspace: WorkspaceOption = None) -> None:
 def session_status(identifier: str, workspace: WorkspaceOption = None) -> None:
     """查看会话的最近状态和已记录的累计指标。"""
     with _cli_errors():
-        info = SessionManager(workspace or Path.cwd()).status(identifier)
+        info = _session_manager(workspace, Path.cwd()).status(identifier)
         typer.echo(json.dumps(info, ensure_ascii=False, indent=2))
 
 
@@ -344,7 +348,7 @@ def compact_session(identifier: str, workspace: WorkspaceOption = None) -> None:
     """手动压缩已完成会话中较早的历史。"""
     async def compact() -> None:
         project = Path.cwd()
-        manager = SessionManager(workspace or project)
+        manager = _session_manager(workspace, project)
         settings = load_settings(project)
         configure_logging(settings.logging.level)
         state = manager.status(identifier)
@@ -405,10 +409,11 @@ def shell(workspace: WorkspaceOption = None, stream: StreamOption = True,
           no_mcp: Annotated[bool, typer.Option("--no-mcp", help="不连接 MCP 服务。")] = False) -> None:
     """打开可跨会话工作的交互终端。"""
     console = Console()
-    workspace = workspace or Path.cwd()
+    project = Path.cwd()
+    workspace = workspace or project
     with _cli_errors():
-        manager = SessionManager(workspace)
-        mode = load_settings(Path.cwd()).permissions.mode
+        manager = _session_manager(workspace, project)
+        mode = load_settings(project).permissions.mode
     active: str | None = None
 
     def selected(args: list[str]) -> str:
@@ -491,7 +496,7 @@ def export_session(
 ) -> None:
     """将会话历史导出到新文件。"""
     with _cli_errors():
-        SessionManager(workspace or Path.cwd()).export(identifier, output)
+        _session_manager(workspace, Path.cwd()).export(identifier, output)
 
 
 @sessions.command("delete")
@@ -501,7 +506,7 @@ def delete_session(
 ) -> None:
     """删除指定会话及其请求与工具输出。"""
     with _cli_errors():
-        manager = SessionManager(workspace or Path.cwd())
+        manager = _session_manager(workspace, Path.cwd())
         if not yes:
             with manager.open(identifier):
                 pass
