@@ -25,6 +25,8 @@ uv run smooth-code chat --no-stream --system "用简体中文回答。" "什么�
 
 在交互终端运行 `uv run smooth-code` 或 `uv run smooth-code shell`。直接输入任务会在当前会话继续对话，首次输入时创建会话。
 
+Agent 在交互终端中用 Rich 渲染 Markdown 回答，包括标题、列表、表格和代码块。默认随模型输出刷新，使用 `--no-stream` 时在回答完成后渲染。将输出重定向到文件或管道时会保留 Markdown 源文本。
+
 | 命令 | 用途 |
 | --- | --- |
 | `/new`、`/sessions`、`/use ID` | 创建、列出和选择会话 |
@@ -45,7 +47,7 @@ uv run smooth-code agent --no-stream "计算 17 × 23。"
 
 `agent` 在一轮任务内保留对话上下文。连续的计算和已声明并行安全的本地读取最多四路并发。写入、命令和 MCP 调用保持顺序，每项调用都经过现有权限检查。结果按模型原始调用顺序回填。默认逐步流式显示模型正文，`--no-stream` 只显示最终回答。
 
-`config.toml` 的 `[agent]` 默认为 8 次逻辑模型请求、180 秒整轮期限。期限覆盖模型请求、API 重试等待及工具处理。按 Ctrl+C 可中断任务，退出码为 130。
+`config.toml` 的 `[agent]` 可用 `max_steps` 限制单轮逻辑模型请求次数，用 `turn_timeout_seconds` 设置整轮期限。省略某项即取消该项上限。整轮期限覆盖模型请求、API 重试等待及工具处理。按 Ctrl+C 可中断任务，退出码为 130。
 
 ## 会话管理
 

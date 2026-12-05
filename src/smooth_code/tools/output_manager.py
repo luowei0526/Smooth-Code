@@ -37,7 +37,7 @@ class ToolOutputManager:
         self._spent = 0
 
     async def project(
-        self, messages: list[Message], *, deadline: float, fresh: tuple[str, ...] = (),
+        self, messages: list[Message], *, deadline: float | None, fresh: tuple[str, ...] = (),
     ) -> list[Message]:
         projected: list[Message] = []
         batch: list[ToolMessage] = []
@@ -63,7 +63,7 @@ class ToolOutputManager:
 
     async def _batch(
         self, messages: list[ToolMessage], calls: dict[str, ToolCall], purpose: str,
-        deadline: float, fresh: tuple[str, ...],
+        deadline: float | None, fresh: tuple[str, ...],
     ) -> list[ToolMessage]:
         cleaned = [_clean_message(message, self._secrets) for message in messages]
         lengths = [len(message.content) for message in cleaned]
@@ -116,7 +116,7 @@ class ToolOutputManager:
         return storage.read_json(path) if path.exists() else {}
 
     async def _summary(
-        self, message: ToolMessage, call: ToolCall | None, purpose: str, deadline: float,
+        self, message: ToolMessage, call: ToolCall | None, purpose: str, deadline: float | None,
     ) -> str | None:
         if self._summarize is None or self._input_limit < 512 or self._spent >= SUMMARY_CALLS:
             return None
@@ -141,10 +141,12 @@ class ToolOutputManager:
         merge = label + "合并以下分段摘要。\n"
         return await self._ask(merge + _sample("\n".join(parts), self._input_limit - len(merge)), deadline)
 
-    async def _ask(self, text: str, deadline: float) -> str | None:
+    async def _ask(self, text: str, deadline: float | None) -> str | None:
         assert self._summarize is not None
-        remaining = deadline - asyncio.get_running_loop().time()
-        timeout = min(8.0, remaining / 4)
+        timeout = 8.0
+        if deadline is not None:
+            remaining = deadline - asyncio.get_running_loop().time()
+            timeout = min(timeout, remaining / 4)
         if timeout < 0.1 or self._spent >= SUMMARY_CALLS:
             return None
         text = redact(text, self._secrets)

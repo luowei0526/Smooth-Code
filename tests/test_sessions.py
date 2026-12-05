@@ -22,7 +22,7 @@ from smooth_code.sessions.journal import SessionJournal
 from smooth_code.sessions.manager import SessionManager
 from smooth_code.tools.base import Tool
 from smooth_code.tools.builtin import create_tool_registry
-from smooth_code.utils.exceptions import SessionError
+from smooth_code.utils.exceptions import SessionError, StepLimitError
 
 
 @pytest.fixture
@@ -42,7 +42,7 @@ def tool_call(identifier, name="change", **arguments):
     return {"id": identifier, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
 
 
-def run_turn(manager, identifier, auth, respond, *, prompt=None, retry=None, skip=None, configure=None):
+def run_turn(manager, identifier, auth, respond, *, prompt=None, retry=None, skip=None, configure=None, settings=None):
     async def execute(journal):
         registry = create_tool_registry(manager.workspace, permission_mode=PermissionMode.TRUST,
                                         output_directory=journal.output_directory, session_output=True)
@@ -50,12 +50,39 @@ def run_turn(manager, identifier, auth, respond, *, prompt=None, retry=None, ski
             configure(registry)
         async with AsyncDeepSeekClient(auth, LLMSettings(max_retries=0), transport=httpx.MockTransport(respond),
                                       record_attempt=journal.request_attempt) as client:
-            loop = AgentLoop(client, AgentSettings(), registry)
+            loop = AgentLoop(client, settings if settings is not None else AgentSettings(), registry)
             return await loop.run_turn(prompt, state=TurnState(), stream=False, journal=journal,
                                        permission_mode=PermissionMode.TRUST, retry_tool=retry, skip_tool=skip)
 
     with manager.open(identifier, secret=auth.api_key.get_secret_value(), writable=True) as journal:
         return asyncio.run(execute(journal))
+
+
+def test_resume_without_step_limit_continues_past_old_default(manager, auth, monkeypatch):
+    identifier = manager.create()
+    steps = iter(range(8))
+
+    def request_tool(_):
+        call = tool_call(f"step-{next(steps)}", "calculator", operation="add", a=1, b=2)
+        return response({"tool_calls": [call]}, "tool_calls")
+
+    with pytest.raises(StepLimitError):
+        run_turn(manager, identifier, auth, request_tool, prompt="Calculate", settings=AgentSettings(max_steps=8))
+    assert manager.status(identifier)["pending_tools"] == 1
+
+    monkeypatch.setattr(cli, "load_auth", lambda _: auth)
+    result = CliRunner().invoke(cli.app, ["shell"], input=f"/use {identifier}\nContinue\n/exit\n")
+    assert result.exit_code == 0, result.exception
+    assert f"/resume {identifier}" in result.stderr
+
+    def finish(request):
+        assert json.loads(request.content)["messages"][-1]["tool_call_id"] == "step-7"
+        return response({"content": "Done"})
+
+    assert run_turn(manager, identifier, auth, finish).message.content == "Done"
+    completed = manager.status(identifier)
+    assert completed["status"] == "succeeded"
+    assert completed["model_steps"] == 9
 
 
 def test_default_cli_persists_retries_and_continues_session(manager, auth, monkeypatch):

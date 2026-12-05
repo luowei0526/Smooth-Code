@@ -83,12 +83,13 @@ class AgentLoop:
             state.steps = journal.accepted_steps
         state.status = TurnStatus.RUNNING
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + self._settings.turn_timeout_seconds
+        timeout_seconds = self._settings.turn_timeout_seconds
+        deadline = None if timeout_seconds is None else loop.time() + timeout_seconds
         timeout = asyncio.timeout_at(deadline)
 
         def check_deadline() -> None:
             # Cached responses and small tools can finish without yielding to the event loop.
-            if loop.time() >= deadline:
+            if deadline is not None and loop.time() >= deadline:
                 raise TurnTimeoutError("Agent 单轮任务超时。")
 
         try:
@@ -173,7 +174,7 @@ class AgentLoop:
         journal: SessionJournal | None,
         outputs: ToolOutputManager,
         context: ContextManager,
-        deadline: float,
+        deadline: float | None,
         with_recall: Callable[[CompletionRequest], CompletionRequest] | None,
     ) -> CompletionResponse:
         used_ids: set[str] = set()
@@ -181,9 +182,10 @@ class AgentLoop:
             if isinstance(message, AssistantMessage):
                 _add_call_ids(message.tool_calls or [], used_ids)
         fresh: tuple[str, ...] = ()
+        max_steps = self._settings.max_steps
         while True:
             check_deadline()
-            if state.steps >= self._settings.max_steps:
+            if max_steps is not None and state.steps >= max_steps:
                 raise StepLimitError("Agent 已达到最大模型步数，任务未完成。")
             raw = journal.messages if journal is not None else state.messages
             messages = await outputs.project(raw, deadline=deadline, fresh=fresh)
@@ -232,7 +234,7 @@ class AgentLoop:
                 raise
             if journal is not None:
                 state.messages.append(journal.response(response, context=True, mcp_tools=advertised or None))
-            if state.steps >= self._settings.max_steps:
+            if max_steps is not None and state.steps >= max_steps:
                 raise StepLimitError("Agent 已达到最大模型步数，任务未完成。")
 
             async def execute(call: ToolCall) -> ToolMessage:
@@ -345,8 +347,9 @@ class AgentLoop:
                 detail = json.dumps({"id": call.id, "tool": call.function.name, "arguments": call.function.arguments},
                                     ensure_ascii=False)
                 raise SessionError(f"工具执行结果未知，请核查后使用 --retry-tool 或 --skip-tool。\n{detail}")
-        if pending and state.steps >= self._settings.max_steps:
-            raise StepLimitError("Agent 已达到最大模型步数。恢复前请提高 max_steps。")
+        max_steps = self._settings.max_steps
+        if pending and max_steps is not None and state.steps >= max_steps:
+            raise StepLimitError("Agent 已达到最大模型步数。恢复前请提高或移除 max_steps。")
         for call in pending:
             check_deadline()
             if call.id == skip:

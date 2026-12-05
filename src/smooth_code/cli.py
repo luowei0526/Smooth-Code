@@ -10,6 +10,8 @@ from typing import Annotated
 import click
 import typer
 from rich.console import Console
+from rich.live import Live
+from rich.markdown import Markdown
 from rich.text import Text
 
 from smooth_code.config import load_auth, load_settings
@@ -137,23 +139,44 @@ def _session_manager(workspace: Path | None, project: Path) -> SessionManager:
 def _agent(
     prompt: str | None, stream: bool, system: str | None, workspace: Path | None,
     permission_mode: PermissionMode | None, session_id: str | None, *, no_session: bool = False,
-    retry_tool: str | None = None, skip_tool: str | None = None, no_mcp: bool = False, progress: bool | None = None,
+    retry_tool: str | None = None, skip_tool: str | None = None, no_mcp: bool = False, interactive: bool = False,
 ) -> None:
     stdout = Console()
     stderr = Console(stderr=True)
     last_step = 0
     line_open = False
+    markdown_chunks: list[str] = []
+    live: Live | None = None
+
+    def render_markdown() -> Markdown:
+        return Markdown("".join(markdown_chunks), hyperlinks=False)
 
     def emit(step: int, text: str) -> None:
-        nonlocal last_step, line_open
-        if last_step != step and line_open:
-            stdout.print()
-        stdout.print(Text(terminal_text(text, multiline=True)), end="", soft_wrap=True)
+        nonlocal last_step, line_open, live
+        if last_step != step:
+            finish_line()
         last_step = step
+        safe_text = terminal_text(text, multiline=True)
+        if stdout.is_terminal and stdout.is_interactive:
+            markdown_chunks.append(safe_text)
+            if not stream:
+                return
+            if live is None:
+                live = Live(console=stdout, get_renderable=render_markdown,
+                            redirect_stdout=False, redirect_stderr=False)
+                live.start(refresh=True)
+            return
+        stdout.print(Text(safe_text), end="", soft_wrap=True)
         line_open = not text.endswith("\n")
 
     def finish_line() -> None:
-        nonlocal line_open
+        nonlocal line_open, live
+        if live is not None:
+            live.stop()
+            live = None
+        elif markdown_chunks:
+            stdout.print(render_markdown())
+        markdown_chunks.clear()
         if line_open:
             stdout.print()
             line_open = False
@@ -186,6 +209,8 @@ def _agent(
             store = manager.open(session_id, secret=secret, secrets=mcp_secrets, writable=True)
 
         with store as journal, ExitStack() as lifetime:
+            if interactive and prompt is not None and journal is not None and journal.incomplete:
+                raise SessionError(f"上一轮尚未完成。请在当前终端输入\n/resume {journal.id}")
             mode = permission_mode
             if mode is None and prompt is None and journal is not None:
                 mode = journal.permission_mode
@@ -269,14 +294,16 @@ def _agent(
                         )
 
             with observe_metrics(journal=journal.record_metric if journal is not None else None,
-                                 display=display if (stderr.is_terminal if progress is None else progress) else None):
+                                 display=display if interactive or stderr.is_terminal else None):
                 asyncio.run(run())
     except KeyboardInterrupt:
+        finish_line()
         if state.status is TurnStatus.SUCCEEDED:
             return
         stderr.print("已中断。")
         raise typer.Exit(130) from None
     except SmoothCodeError as error:
+        finish_line()
         stderr.print(Text(terminal_text(str(error), multiline=True)))
         raise typer.Exit(1) from None
     finally:
@@ -381,7 +408,7 @@ def compact_session(identifier: str, workspace: WorkspaceOption = None) -> None:
                 outputs = ToolOutputManager(journal.output_directory, cache_directory=journal.directory,
                                             secrets=(secret, *protected))
                 timeout = settings.agent.turn_timeout_seconds
-                deadline = asyncio.get_running_loop().time() + timeout
+                deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
                 with observe_metrics(journal=journal.record_metric):
                     try:
                         async with asyncio.timeout_at(deadline):
@@ -436,7 +463,7 @@ def shell(workspace: WorkspaceOption = None, stream: StreamOption = True,
             if not line.lstrip().startswith("/"):
                 if active is None:
                     active = manager.create()
-                _agent(line, stream, None, workspace, mode, active, no_mcp=no_mcp, progress=True)
+                _agent(line, stream, None, workspace, mode, active, no_mcp=no_mcp, interactive=True)
                 continue
             try:
                 command, *args = shlex.split(line)
@@ -465,7 +492,7 @@ def shell(workspace: WorkspaceOption = None, stream: StreamOption = True,
                 identifier = selected(target)
                 manager.status(identifier)
                 active = identifier
-                _agent(None, stream, None, workspace, None, active, no_mcp=no_mcp, progress=True,
+                _agent(None, stream, None, workspace, None, active, no_mcp=no_mcp, interactive=True,
                        retry_tool=args[1] if args and args[0] == flags[0] else None,
                        skip_tool=args[1] if args and args[0] == flags[1] else None)
             elif command == "/permission" and len(args) <= 1:

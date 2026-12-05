@@ -204,7 +204,15 @@ def test_shell_switches_sessions_and_only_overrides_new_turn_permissions(workspa
     assert '"metrics": null' in result.stdout
 
 
-def test_shell_streams_answer_and_shows_only_safe_tool_progress(workspace, auth, monkeypatch, agent_project):
+@pytest.mark.parametrize("terminal", [False, True])
+def test_shell_streams_answer_and_shows_only_safe_tool_progress(
+    workspace, auth, monkeypatch, agent_project, terminal,
+):
+    if terminal:
+        console = cli.Console
+        monkeypatch.setattr(cli, "Console", lambda **options: console(
+            force_terminal=True, force_interactive=True, **options,
+        ))
     tool_name = "calculator"
     arguments = json.dumps({"operation": "multiply", "a": 17, "b": 23})
     turn = 0
@@ -220,7 +228,7 @@ def test_shell_streams_answer_and_shows_only_safe_tool_progress(workspace, auth,
             }]}
             reason = "tool_calls"
         else:
-            delta, reason = {"content": "答案 391"}, "stop"
+            delta, reason = {"content": "## 答案 391"}, "stop"
         chunk = {"id": "stream", "model": "deepseek-flash", "choices": [
             {"index": 0, "delta": delta, "finish_reason": reason},
         ]}
@@ -234,7 +242,8 @@ def test_shell_streams_answer_and_shows_only_safe_tool_progress(workspace, auth,
     result = CliRunner().invoke(cli.app, ["shell", "--workspace", str(workspace), "--no-mcp"],
                                 input="计算\n/exit\n")
     assert result.exit_code == 0, (result.exception, result.output)
-    assert "正在计算\n答案 391" in result.stdout
+    assert "正在计算" in result.stdout and "答案 391" in result.stdout
+    assert ("## 答案 391" in result.stdout) is not terminal
     assert "工具 calculator · 开始" in result.stderr and "工具 calculator · 完成" in result.stderr
     assert arguments not in result.stderr and "calculator" not in result.stdout
 

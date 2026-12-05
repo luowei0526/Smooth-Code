@@ -8,8 +8,8 @@ retry_base_delay = 1.0
 retry_max_delay = 30.0
 
 [agent]
-max_steps = 8
-turn_timeout_seconds = 180.0
+# max_steps = 32
+# turn_timeout_seconds = 900.0
 
 [context]
 compress_threshold_tokens = 350000

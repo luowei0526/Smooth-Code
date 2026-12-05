@@ -78,8 +78,8 @@ class LogSettings(BaseModel):
 class AgentSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True, strict=True)
 
-    max_steps: PositiveInt = 8
-    turn_timeout_seconds: PositiveSeconds = 180.0
+    max_steps: PositiveInt | None = None
+    turn_timeout_seconds: PositiveSeconds | None = None
 
 
 class ContextSettings(BaseModel):
