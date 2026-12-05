@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
+import os
 import re
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -121,17 +123,21 @@ class _Search(Arguments):
 
 
 class MemoryManager:
-    def __init__(self, workspace: Path, *, secrets: tuple[str, ...] = (), user_directory: Path | None = None) -> None:
+    def __init__(
+        self, workspace: Path, *, storage_project: Path, secrets: tuple[str, ...] = (),
+        user_directory: Path | None = None,
+    ) -> None:
         try:
             root = workspace.resolve(strict=True)
         except (OSError, RuntimeError):
             raise MemoryStoreError("记忆工作区不可访问。") from None
         if not root.is_dir():
             raise MemoryStoreError("记忆工作区必须是目录。")
+        workspace_id = hashlib.sha256(os.fsencode(os.path.normcase(root))).hexdigest()
         self._secrets = variants(secrets)
         self._stores = {
             Scope.USER: MemoryStore(user_directory or user_config_directory() / "data", Scope.USER),
-            Scope.PROJECT: MemoryStore(root / "data" / "project_memory", Scope.PROJECT),
+            Scope.PROJECT: MemoryStore(storage_project / "data" / "project_memory" / workspace_id, Scope.PROJECT),
         }
 
     def show(self, scope: Scope) -> tuple[Entry, ...]:

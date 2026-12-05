@@ -218,7 +218,7 @@ def _agent(
                 mode = settings.permissions.mode
             if system_message is not None and journal is None:
                 state.messages.append(system_message)
-            memory = (MemoryManager(workspace, secrets=(secret, *mcp_secrets))
+            memory = (MemoryManager(workspace, storage_project=project_root, secrets=(secret, *mcp_secrets))
                       if settings.memory.enabled and journal is not None else None)
             output_directory = (journal.output_directory if journal else
                                 Path(lifetime.enter_context(TemporaryDirectory(prefix="smooth-code-outputs-"))))
@@ -317,7 +317,8 @@ MemoryScopeOption = Annotated[Scope, typer.Option("--scope", help="记忆范围�
 def show_memory(scope: MemoryScopeOption, workspace: WorkspaceOption = None) -> None:
     """查看指定范围的长期记忆。"""
     with _cli_errors():
-        memory = MemoryManager(workspace or Path.cwd(), secrets=configured_secrets())
+        project = Path.cwd()
+        memory = MemoryManager(workspace or project, storage_project=project, secrets=configured_secrets())
         for entry in memory.show(scope):
             source = f"{entry.source.session_id}/{entry.source.message_id}"
             typer.echo(terminal_text(f"{entry.id}\t{entry.category}\t{entry.text}\t{source}", multiline=True))
@@ -331,7 +332,8 @@ def clear_memory(
 ) -> None:
     """清理指定范围的长期记忆。"""
     with _cli_errors():
-        memory = MemoryManager(workspace or Path.cwd())
+        project = Path.cwd()
+        memory = MemoryManager(workspace or project, storage_project=project)
         target = f"{scope.value} 记忆 {identifier}" if identifier else f"全部 {scope.value} 记忆"
         if not yes and not typer.confirm(f"删除{target}？", default=False, err=True):
             return

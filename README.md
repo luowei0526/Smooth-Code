@@ -141,7 +141,7 @@ uv run smooth-code agent --permission-mode plan '审阅项目结构并给出修�
 
 已保存会话的 Agent 轮次成功后，Smooth Code 会在输出最终回答后另外发起一次 DeepSeek 请求，提取和更新可复用信息。分析时限为 10 秒，失败后仍保留已完成的任务结果。用户级只提取用户明确表达且长期适用的偏好与纠正，项目级保存当前工作区的技术知识、约束和参考信息。
 
-用户级 `memory.md` 在 Windows 位于 `%LOCALAPPDATA%/SmoothCode/data/`，其他平台位于 `$XDG_CONFIG_HOME/SmoothCode/data/`，未设置时使用 `~/.config/SmoothCode/data/`。项目级文件位于工作区的 `data/project_memory/memory.md`，默认由 Git 忽略。新任务自动召回用户级记忆，Agent 可用 `SearchMemory` 按需查询当前项目的记忆。
+用户级 `memory.md` 在 Windows 位于 `%LOCALAPPDATA%/SmoothCode/data/`，其他平台位于 `$XDG_CONFIG_HOME/SmoothCode/data/`，未设置时使用 `~/.config/SmoothCode/data/`。项目级文件位于 Smooth Code 启动目录的 `data/project_memory/<工作区标识>/memory.md`，默认由 Git 忽略。Windows 启动器使用 Smooth Code 仓库作为启动目录。工作区标识根据绝对路径生成，移动项目后会使用新的标识。旧版写在工作区里的项目记忆保留在原处，新位置从空白开始。新任务自动召回用户级记忆，Agent 可用 `SearchMemory` 按需查询当前项目的记忆。
 
 在 `config.toml` 中设置 `[memory].update_enabled = false` 可以保留召回并关闭自动更新，设置 `[memory].enabled = false` 可以关闭两项功能。Plan 模式仅召回，`--no-session` 隔离长期记忆的读取与写入。
 

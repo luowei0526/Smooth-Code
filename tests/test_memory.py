@@ -27,14 +27,16 @@ from smooth_code.utils.exceptions import MemoryStoreError
 def homes(monkeypatch):
     with TemporaryDirectory(prefix="smooth-code-memory-tests-") as directory:
         root = Path(directory)
-        projects = (root / "one", root / "two")
+        projects = (root / "one" / "project", root / "two" / "project")
         for project in projects:
-            project.mkdir()
+            project.mkdir(parents=True)
+        agent_project = root / "agent"
+        agent_project.mkdir()
         profile = root / "profile"
         with monkeypatch.context() as environment:
             environment.setenv("LOCALAPPDATA", str(profile))
             environment.setenv("XDG_CONFIG_HOME", str(profile))
-            environment.chdir(projects[0])
+            environment.chdir(agent_project)
             yield projects[0], projects[1], profile / "SmoothCode" / "data"
 
 
@@ -91,6 +93,15 @@ def _names(payload):
 def test_memory_extracts_recalls_deduplicates_and_isolates_projects(homes, auth, monkeypatch):
     one, two, user_dir = homes
     first = "今后默认使用 uv。本项目遵循蓝色接口规范。"
+    second = "另一个项目使用绿色接口规范。"
+    legacy = MemoryStore(one / "data" / "project_memory", Scope.PROJECT)
+    legacy_entry = Entry(
+        id="mem_" + "a" * 32, category="project_knowledge", text="旧版项目记忆",
+        source=Source(session_id="session_" + "a" * 32, message_id="message_1"),
+    )
+    assert legacy.commit(legacy.load(), (legacy_entry,))
+    legacy_bytes = legacy.path.read_bytes()
+    central = Path.cwd() / "data" / "project_memory"
     analyses = []
     task = first
     project = one
@@ -103,7 +114,7 @@ def test_memory_extracts_recalls_deduplicates_and_isolates_projects(homes, auth,
             assert payload["stream"] is False and payload["thinking"] == {"type": "disabled"} and "tools" not in payload
             analyses.append(data)
             directory, = [
-                d for d in (one / "data" / "sessions").glob("session_*")
+                d for d in (Path.cwd() / "data" / "sessions").glob("session_*")
                 if task in (d / "transcript.jsonl").read_text(encoding="utf-8")
             ]
             assert storage.read_json(directory / "state.json")["status"] == "succeeded"
@@ -111,6 +122,9 @@ def test_memory_extracts_recalls_deduplicates_and_isolates_projects(homes, auth,
                 assert data["existing_memory"] == {"user": [], "project": []}
                 return _update(_proposal(data, "user", "今后默认使用 uv", "默认使用 uv"),
                                _proposal(data, "project", "蓝色接口规范", "本项目遵循蓝色接口规范"))
+            if task == second:
+                assert data["existing_memory"]["project"] == []
+                return _update(_proposal(data, "project", "绿色接口规范", "使用绿色接口规范"))
             assert data["existing_memory"]["project"][0]["text"] == "本项目遵循蓝色接口规范"
             return _update(_proposal(data, "project", "蓝色接口规范", " 本项目遵循蓝色接口规范 "))
         messages = payload["messages"]
@@ -121,6 +135,8 @@ def test_memory_extracts_recalls_deduplicates_and_isolates_projects(homes, auth,
         if task == "临时运行":
             assert all("默认使用 uv" not in row["content"] for row in messages)
             return _response("临时任务完成")
+        if task == second:
+            return _response("第二个项目完成")
         assert "默认使用 uv" in messages[0]["content"]
         assert "蓝色接口规范" not in messages[0]["content"]
         if messages[-1]["role"] == "user":
@@ -144,7 +160,7 @@ def test_memory_extracts_recalls_deduplicates_and_isolates_projects(homes, auth,
     assert [row["message"]["role"] for row in storage.read_lines(directory / "transcript.jsonl")] == [
         "system", "user", "assistant",
     ]
-    project_file = one / "data" / "project_memory" / "memory.md"
+    project_file, = central.glob("*/memory.md")
     assert "蓝色接口规范" in project_file.read_text(encoding="utf-8")
     assert project_file.with_name(".gitignore").read_text() == "*\n"
     original_bytes = project_file.read_bytes()
@@ -168,6 +184,23 @@ def test_memory_extracts_recalls_deduplicates_and_isolates_projects(homes, auth,
     ephemeral = _run(one, task, "--no-session")
     assert ephemeral.exit_code == 0, (ephemeral.exception, ephemeral.stderr)
     assert len(analyses) == 2
+
+    task, project = second, two
+    added = _run(two, task)
+    assert added.exit_code == 0, (added.exception, added.stderr)
+    assert len(list(central.glob("*/memory.md"))) == 2
+    assert not (two / "data" / "project_memory").exists()
+
+    runner = CliRunner()
+    show = runner.invoke(cli.app, ["shell", "--workspace", str(one)], input="/memory\n/exit\n")
+    assert show.exit_code == 0 and "蓝色接口规范" in show.output and "旧版项目记忆" not in show.output
+    cleared = runner.invoke(cli.app, ["memory", "clear", "--scope", "project", "--workspace", str(one), "--yes"])
+    assert cleared.exit_code == 0, cleared.exception
+    show_one = runner.invoke(cli.app, ["memory", "show", "--scope", "project", "--workspace", str(one)])
+    show_two = runner.invoke(cli.app, ["memory", "show", "--scope", "project", "--workspace", str(two)])
+    assert show_one.exit_code == 0 and not show_one.output
+    assert show_two.exit_code == 0 and "绿色接口规范" in show_two.output
+    assert legacy.path.read_bytes() == legacy_bytes
 
 
 def test_memory_updates_same_id_deletes_and_supports_offline_commands(homes, auth, monkeypatch):
@@ -199,7 +232,7 @@ def test_memory_updates_same_id_deletes_and_supports_offline_commands(homes, aut
     entry, = store.load().entries
     assert entry.id == identifier and entry.text == "使用 rye"
     assert entry.source.session_id == _session(response).name
-    assert MemoryManager(one).show(Scope.PROJECT) == ()
+    assert MemoryManager(one, storage_project=Path.cwd()).show(Scope.PROJECT) == ()
 
     def unexpected_auth(_):
         raise AssertionError("offline memory commands must not load API authentication")
@@ -271,7 +304,8 @@ def test_memory_clear_invalidates_an_inflight_update(homes, auth, monkeypatch):
     result = _run(project, "今后默认使用 uv。本项目采用蓝色接口规范。")
     assert result.exit_code == 0, (result.exception, result.stderr)
     assert user.load().entries == ()
-    assert [entry.text for entry in MemoryManager(project).show(Scope.PROJECT)] == ["蓝色接口规范"]
+    memory = MemoryManager(project, storage_project=Path.cwd())
+    assert [entry.text for entry in memory.show(Scope.PROJECT)] == ["蓝色接口规范"]
 
 
 def test_memory_write_failure_preserves_previous_file_and_turn_success(homes, auth, monkeypatch):
@@ -304,7 +338,7 @@ def test_memory_write_failure_preserves_previous_file_and_turn_success(homes, au
 
 def test_memory_store_rejects_linked_files_and_general_tools_block_access(homes):
     project, _, user_dir = homes
-    store = MemoryStore(project / "data" / "project_memory", Scope.PROJECT)
+    store = MemoryStore(Path.cwd() / "data" / "project_memory" / "example-workspace", Scope.PROJECT)
     source = Source(session_id="session_" + "a" * 32, message_id="message_1")
     entry = Entry(id="mem_" + "b" * 32, category="project_knowledge", text="项目经验", source=source)
     assert store.commit(store.load(), (entry,))
@@ -316,7 +350,7 @@ def test_memory_store_rejects_linked_files_and_general_tools_block_access(homes)
         store.clear(None)
     linked.unlink()
     assert store.load().entries == (entry,)
-    workspace = Workspace(project.parent)
+    workspace = Workspace(project.parent.parent)
     for path in (store.path, user_dir / "memory.md"):
         with pytest.raises(ToolInputError, match="excluded_path"):
             workspace.path(str(path))
