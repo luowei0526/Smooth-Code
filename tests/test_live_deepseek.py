@@ -1,6 +1,8 @@
 import asyncio
 import json
 import re
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -8,6 +10,7 @@ from smooth_code.config import load_auth, load_settings
 from smooth_code.core.loop import AgentLoop
 from smooth_code.core.state import TurnState, TurnStatus
 from smooth_code.llm.base import (
+    AssistantMessage,
     CompletionRequest,
     CompletionResponse,
     ContentDelta,
@@ -19,6 +22,7 @@ from smooth_code.llm.base import (
     UserMessage,
 )
 from smooth_code.llm.deepseek import AsyncDeepSeekClient, DeepSeekClient
+from smooth_code.tools.builtin import create_tool_registry
 from smooth_code.tools.calculator import CALCULATOR
 
 
@@ -76,3 +80,30 @@ def test_live_agent_calculator(live_root):
         assert re.search(r"\b391\b", final.message.content or "")
 
     asyncio.run(run())
+
+
+def test_live_agent_reads_workspace_file(live_root):
+    async def run(workspace: Path):
+        state = TurnState()
+        settings = load_settings(live_root)
+        registry = create_tool_registry(workspace)
+        for name in ("WriteFile", "EditFile", "RunCommand"):
+            registry.unregister(name)
+        async with AsyncDeepSeekClient(load_auth(live_root), settings.llm) as client:
+            agent = AgentLoop(client, settings.agent, registry)
+            final = await agent.run_turn("请读取 marker.txt 并在最终回答中复述文件内容。", state=state)
+        reads = [
+            call.id for message in state.messages if isinstance(message, AssistantMessage)
+            for call in message.tool_calls or () if call.function.name == "ReadFile"
+        ]
+        results = [
+            json.loads(message.content) for message in state.messages
+            if isinstance(message, ToolMessage) and message.tool_call_id in reads
+        ]
+        assert any(result["ok"] and result["result"]["content"] == "smooth-code-check-7261" for result in results)
+        assert "smooth-code-check-7261" in (final.message.content or "")
+
+    with TemporaryDirectory(prefix="smooth-code-live-") as directory:
+        workspace = Path(directory)
+        (workspace / "marker.txt").write_text("smooth-code-check-7261", encoding="utf-8")
+        asyncio.run(run(workspace))

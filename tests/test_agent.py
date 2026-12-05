@@ -1,5 +1,7 @@
 import asyncio
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import httpx
 import pytest
@@ -306,3 +308,39 @@ def test_cli_agent_ctrl_c(monkeypatch):
     result = CliRunner().invoke(cli.app, ["agent", "hello"])
     assert result.exit_code == 130
     assert "已中断" in result.stderr
+
+
+def test_cli_workspace_tools_are_selectable_and_return_results(monkeypatch, auth):
+    expected = {
+        "calculator", "ReadFile", "WriteFile", "EditFile", "ListDirectory",
+        "SearchFiles", "SearchText", "RunCommand", "ReadToolOutput",
+    }
+
+    def respond(request):
+        payload = json.loads(request.content)
+        assert {tool["function"]["name"] for tool in payload["tools"]} == expected
+        assert "tool_choice" not in payload
+        messages = payload["messages"]
+        if messages[-1]["role"] == "user":
+            name, call_id, arguments = "WriteFile", "write", {"path": "note.txt", "content": "测试内容"}
+        elif messages[-1]["tool_call_id"] == "write":
+            assert json.loads(messages[-1]["content"])["ok"]
+            name, call_id, arguments = "ReadFile", "read", {"path": "note.txt"}
+        else:
+            assert messages[-1]["tool_call_id"] == "read"
+            assert json.loads(messages[-1]["content"])["result"]["content"] == "测试内容"
+            return answer(request, {"content": "已写入并确认。"}, "stop")
+        return answer(request, {"tool_calls": [{
+            "id": call_id, "function": {"name": name, "arguments": json.dumps(arguments)},
+        }]}, "tool_calls")
+
+    monkeypatch.setattr(cli, "load_auth", lambda _root: auth)
+    monkeypatch.setattr(cli, "load_settings", lambda _root: Settings())
+    monkeypatch.setattr(cli, "AsyncDeepSeekClient", lambda auth, settings: AsyncDeepSeekClient(
+        auth, settings, transport=httpx.MockTransport(respond)
+    ))
+    with TemporaryDirectory(prefix="smooth-code-cli-workspace-") as directory:
+        result = CliRunner().invoke(cli.app, ["agent", "创建笔记并读回确认", "--workspace", directory, "--no-stream"])
+        assert result.exit_code == 0, result.exception
+        assert result.stdout == "已写入并确认。\n"
+        assert (Path(directory) / "note.txt").read_text(encoding="utf-8") == "测试内容"

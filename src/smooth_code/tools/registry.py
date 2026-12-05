@@ -1,0 +1,91 @@
+import json
+from collections.abc import Iterable
+from dataclasses import dataclass
+
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError
+from jsonschema.exceptions import ValidationError as SchemaValidationError
+from pydantic import JsonValue
+
+from smooth_code.llm.base import ToolCall, ToolDefinition, ToolMessage
+from smooth_code.tools.base import Tool, ToolInputError
+from smooth_code.utils.exceptions import AgentError, ProtocolError
+
+
+@dataclass(frozen=True)
+class _Registration:
+    tool: Tool
+    validator: Draft202012Validator
+
+
+class ToolRegistry:
+    def __init__(self, tools: Iterable[Tool] = ()) -> None:
+        self._entries: dict[str, _Registration] = {}
+        for tool in tools:
+            self.register(tool)
+
+    def register(self, tool: Tool) -> None:
+        if tool.name in self._entries:
+            raise AgentError("Agent 工具名称重复。")
+        definition = tool.definition.model_copy(deep=True)
+        if definition.function.parameters is None:
+            definition.function.parameters = tool.parameters
+        registered = Tool(definition, tool.run)
+        try:
+            Draft202012Validator.check_schema(registered.parameters)
+        except SchemaError:
+            raise AgentError("Agent 工具参数 Schema 无效。") from None
+        self._entries[tool.name] = _Registration(registered, Draft202012Validator(registered.parameters))
+
+    def unregister(self, name: str) -> bool:
+        return self._entries.pop(name, None) is not None
+
+    def get(self, name: str) -> Tool | None:
+        entry = self._entries.get(name)
+        if entry is None:
+            return None
+        return Tool(entry.tool.definition.model_copy(deep=True), entry.tool.run)
+
+    def definitions(self) -> list[ToolDefinition]:
+        return [entry.tool.definition.model_copy(deep=True) for entry in self._entries.values()]
+
+    async def dispatch(self, call: ToolCall) -> ToolMessage:
+        entry = self._entries.get(call.function.name)
+        if entry is None:
+            content = _failure("unknown_tool")
+        else:
+            try:
+                arguments = call.function.parse_arguments()
+                # json.loads can turn an overflowing exponent into infinity.
+                json.dumps(arguments, allow_nan=False)
+                entry.validator.validate(arguments)
+            except (ProtocolError, SchemaValidationError, ValueError, RecursionError):
+                content = _failure("invalid_arguments")
+            except Exception:
+                content = _failure("tool_validation_failed")
+            else:
+                try:
+                    value = await entry.tool.execute(arguments)
+                except ToolInputError as error:
+                    content = _failure(error.code, error.result)
+                except Exception:
+                    content = _failure("tool_execution_failed")
+                else:
+                    content = _encode({"ok": True, "result": value})
+        return ToolMessage(content=content, tool_call_id=call.id)
+
+
+def _failure(code: str, result: JsonValue = None) -> str:
+    payload: dict[str, JsonValue] = {"ok": False, "error": code}
+    if result is not None:
+        payload["result"] = result
+    return _encode(payload)
+
+
+def _encode(payload: dict[str, JsonValue]) -> str:
+    try:
+        content = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+        content.encode("utf-8")
+    except (TypeError, ValueError, RecursionError, OverflowError):
+        return '{"ok": false, "error": "tool_execution_failed"}'
+    return content

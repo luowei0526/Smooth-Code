@@ -1,5 +1,4 @@
 import asyncio
-import json
 from collections.abc import Callable, Iterable
 from contextlib import aclosing
 
@@ -14,20 +13,16 @@ from smooth_code.llm.base import (
     ToolMessage,
     UserMessage,
 )
-from smooth_code.tools.base import Tool, ToolInputError
+from smooth_code.tools.base import Tool
+from smooth_code.tools.registry import ToolRegistry
 from smooth_code.utils.exceptions import AgentError, ProtocolError, StepLimitError, TurnTimeoutError
 
 
 class AgentLoop:
-    def __init__(self, client: AsyncLLMClient, settings: AgentSettings, tools: Iterable[Tool]) -> None:
+    def __init__(self, client: AsyncLLMClient, settings: AgentSettings, tools: ToolRegistry | Iterable[Tool]) -> None:
         self._client = client
         self._settings = settings
-        self._tools: dict[str, Tool] = {}
-        for tool in tools:
-            name = tool.definition.function.name
-            if name in self._tools:
-                raise AgentError("Agent 工具名称重复。")
-            self._tools[name] = tool
+        self._tools = tools if isinstance(tools, ToolRegistry) else ToolRegistry(tools)
 
     async def run_turn(
         self,
@@ -89,7 +84,7 @@ class AgentLoop:
             check_deadline()
             request = CompletionRequest(
                 messages=state.messages,
-                tools=[tool.definition for tool in self._tools.values()] or None,
+                tools=self._tools.definitions() or None,
             )
             state.steps += 1
             if stream:
@@ -113,7 +108,7 @@ class AgentLoop:
             results: list[ToolMessage] = []
             for call in message.tool_calls:
                 check_deadline()
-                results.append(await self._execute(call))
+                results.append(await self._tools.dispatch(call))
             check_deadline()
             # Publish the assistant message and the whole tool batch together.
             state.messages.extend([message, *results])
@@ -138,32 +133,8 @@ class AgentLoop:
                     emitted = True
         raise ProtocolError("DeepSeek 流式响应缺少完整结果。")
 
-    async def _execute(self, call: ToolCall) -> ToolMessage:
-        tool = self._tools.get(call.function.name)
-        if tool is None:
-            content = _tool_failure("unknown_tool")
-        else:
-            try:
-                arguments = call.function.parse_arguments()
-            except ProtocolError:
-                content = _tool_failure("invalid_arguments")
-            else:
-                try:
-                    value = await tool.run(arguments)
-                    content = json.dumps({"ok": True, "result": value}, ensure_ascii=False, allow_nan=False)
-                except ToolInputError as error:
-                    content = _tool_failure(error.code)
-                except Exception:
-                    content = _tool_failure("tool_execution_failed")
-        return ToolMessage(content=content, tool_call_id=call.id)
-
-
 def _add_call_ids(calls: list[ToolCall], used_ids: set[str]) -> None:
     for call in calls:
         if not call.id.strip() or call.id in used_ids:
             raise ProtocolError("DeepSeek 工具调用 ID 为空或重复。")
         used_ids.add(call.id)
-
-
-def _tool_failure(code: str) -> str:
-    return json.dumps({"ok": False, "error": code}, ensure_ascii=False)

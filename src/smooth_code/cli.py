@@ -13,7 +13,7 @@ from smooth_code.core.loop import AgentLoop
 from smooth_code.core.state import TurnState
 from smooth_code.llm.base import CompletionRequest, ContentDelta, Message, SystemMessage, UserMessage
 from smooth_code.llm.deepseek import AsyncDeepSeekClient, DeepSeekClient
-from smooth_code.tools.calculator import CALCULATOR
+from smooth_code.tools.builtin import create_tool_registry
 from smooth_code.utils.exceptions import SmoothCodeError
 from smooth_code.utils.logger import configure_logging
 
@@ -76,8 +76,9 @@ def agent(
     prompt: Annotated[str, typer.Argument(help="交给 Agent 的任务。")],
     stream: Annotated[bool, typer.Option("--stream/--no-stream", help="逐段输出模型正文。")] = True,
     system: Annotated[str | None, typer.Option(help="可选的系统消息。")] = None,
+    workspace: Annotated[Path | None, typer.Option(help="工具工作区，默认为当前目录。")] = None,
 ) -> None:
-    """运行一轮可调用计算器的 Agent 任务。"""
+    """运行一轮可使用工作区工具的 Agent 任务。"""
     stdout = Console()
     stderr = Console(stderr=True)
     last_step = 0
@@ -97,10 +98,11 @@ def agent(
         configure_logging(settings.logging.level)
         auth = load_auth(project_root)
         state = TurnState(messages=[SystemMessage(content=system)] if system is not None else [])
+        registry = create_tool_registry(workspace or project_root)
 
         async def run() -> None:
             async with AsyncDeepSeekClient(auth, settings.llm) as client:
-                loop = AgentLoop(client, settings.agent, [CALCULATOR])
+                loop = AgentLoop(client, settings.agent, registry)
                 final = await loop.run_turn(prompt, state=state, stream=stream, on_text=emit)
                 if not stream and final.message.content:
                     emit(state.steps, final.message.content)

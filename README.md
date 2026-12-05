@@ -28,9 +28,31 @@ uv run smooth-code agent "请用计算器计算 17 × 23。"
 uv run smooth-code agent --no-stream "计算 17 × 23。"
 ```
 
-`agent` 在一轮任务内保留对话上下文。模型决定是否使用计算器，Agent 按顺序执行同一批工具调用，并把结果交给模型继续回答。计算器支持加、减、乘、除，使用双精度浮点数。默认逐步流式显示模型正文，`--no-stream` 只显示最终回答。
+`agent` 在一轮任务内保留对话上下文。模型决定使用哪些工具，Agent 按顺序执行同一批调用，并把结果交给模型继续回答。默认逐步流式显示模型正文，`--no-stream` 只显示最终回答。
 
 `config.toml` 的 `[agent]` 默认为 8 次逻辑模型请求、180 秒整轮期限。期限覆盖模型请求、API 重试等待及工具处理。按 Ctrl+C 可中断任务，退出码为 130。
+
+## 工作区工具
+
+```powershell
+uv run smooth-code agent --workspace 'D:\Projects\my-project' '找出 README 中的安装命令。'
+```
+
+默认工作区为启动目录。设置 `--workspace` 后，Smooth Code 仍从启动目录加载 `config.toml` 和 `auth.json`。文件工具使用工作区相对路径，排除 `auth.json`、`.git` 和虚拟环境等内部路径。
+
+| 工具 | 行为 |
+| --- | --- |
+| `calculator` | 对两个数字进行加、减、乘、除，使用双精度浮点数 |
+| `ReadFile` | 分页读取 UTF-8 文本，行号从 1 开始 |
+| `WriteFile` | 在已有目录中创建 UTF-8 文件，传 `overwrite=true` 可覆盖 |
+| `EditFile` | 替换一次唯一匹配的文本，保留未编辑部分和换行 |
+| `ListDirectory` | 列出直接子项的名称和类型 |
+| `SearchFiles` | 使用相对 glob 查找文件，`**` 可匹配任意目录深度 |
+| `SearchText` | 搜索字面文本，返回路径、行号和匹配预览 |
+| `RunCommand` | 以可执行程序和参数列表启动进程，分别返回 stdout、stderr 和退出码 |
+| `ReadToolOutput` | 从调用方注入的输出目录分页读取现有文件。普通 CLI 返回 `output_unavailable` |
+
+目录和搜索工具最多返回 100 项。文件读取每页默认 200 行，最多返回 64 KiB 的完整文本行。`RunCommand` 的 stdout 和 stderr 各保留最多 64 KiB，默认超时 30 秒。在 Windows 上，`executable` 接受 `.exe` 和 `.com` 程序。命令以当前用户身份运行，工作区用于设置启动目录。写入、编辑和命令会实际执行，权限管理安排在下一阶段。
 
 ## 可选镜像
 
@@ -52,6 +74,8 @@ Remove-Item Env:UV_DEFAULT_INDEX
 
 使用 `AsyncDeepSeekClient` 配合 `AgentLoop.run_turn(prompt, state=TurnState())` 运行 Agent。`TurnState` 记录消息、模型步数和结束状态。流式回调 `on_text(step, text)` 接收正文片段和当前模型步数。需要继续已有上下文时，可以用完整的消息历史初始化一个新的 `TurnState`。
 
+通过 `create_tool_registry(workspace_root, output_directory=...)` 加载内置工具，再将注册表传给 `AgentLoop`。`output_directory` 可省略。用 `register(tool)` 加入自定义工具，用 `unregister(name)` 移除工具。注册表按工具声明的 JSON Schema 校验参数，并保留每次调用的 `tool_call_id`。
+
 ## 测试
 
 ```powershell
@@ -64,4 +88,4 @@ uv run pytest
 uv run pytest --live-deepseek tests/test_live_deepseek.py
 ```
 
-只验证 Agent 计算器闭环时，在同一命令末尾添加 `-k agent_calculator`。
+只验证 Agent 的工作区读取时，在同一命令末尾添加 `-k reads_workspace_file`。
