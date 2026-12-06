@@ -7,6 +7,7 @@ import pytest
 from typer.testing import CliRunner
 
 from smooth_code import cli
+from smooth_code.config import load_agent_instructions
 from smooth_code.llm.deepseek import DeepSeekClient
 
 runner = CliRunner()
@@ -27,6 +28,25 @@ def test_help_and_missing_auth(project_dir):
     assert result.stdout == ""
     assert "缺少 auth.json" in result.stderr
     assert "Traceback" not in result.stderr
+
+
+def test_missing_and_blank_agent_instructions(project_dir):
+    assert load_agent_instructions(project_dir) == ""
+    (project_dir / "AGENTS.md").write_text(" \n\t", encoding="utf-8-sig")
+    assert load_agent_instructions(project_dir) == ""
+
+
+@pytest.mark.parametrize("file_kind", ["directory", "invalid_utf8"])
+def test_unreadable_agent_instructions_stop_turn(project_dir, file_kind):
+    path = project_dir / "AGENTS.md"
+    if file_kind == "directory":
+        path.mkdir()
+    else:
+        path.write_bytes(b"\xff")
+    result = runner.invoke(cli.app, ["agent", "hello", "--no-mcp"])
+    assert result.exit_code == 1
+    assert "AGENTS.md" in result.stderr and "UTF-8" in result.stderr
+    assert not (project_dir / "data" / "sessions").exists()
 
 
 def test_invalid_auth_does_not_print_secret(project_dir, auth):

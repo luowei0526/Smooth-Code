@@ -18,7 +18,7 @@ from rich.live import Live
 from rich.markdown import Markdown
 from rich.text import Text
 
-from smooth_code.config import GITHUB_TOKEN_ENV, load_auth, load_settings, save_github_token
+from smooth_code.config import GITHUB_TOKEN_ENV, load_agent_instructions, load_auth, load_settings, save_github_token
 from smooth_code.core.context import RECENT_TURNS, ContextManager
 from smooth_code.core.loop import AgentLoop
 from smooth_code.core.state import TurnState, TurnStatus
@@ -201,6 +201,7 @@ async def _agent(
     state = TurnState()
     try:
         project_root = Path.cwd()
+        agent_instructions = load_agent_instructions(project_root)
         settings = load_settings(project_root)
         configure_logging(settings.logging.level)
         auth = load_auth(project_root)
@@ -290,7 +291,7 @@ async def _agent(
                     )
                     loop = AgentLoop(
                         client, settings.agent, registry, mcp=mcp, output_manager=outputs,
-                        context_settings=settings.context, memory=memory,
+                        context_settings=settings.context, memory=memory, system_prefix=agent_instructions,
                         summarize_context=auxiliary_completion(
                             "context_summary", journal.context_summary_attempt if journal else None,
                         ),

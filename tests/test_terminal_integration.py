@@ -268,20 +268,29 @@ def test_shell_streams_answer_and_shows_only_safe_tool_progress(
         ))
     tool_name = "calculator"
     arguments = json.dumps({"operation": "multiply", "a": 17, "b": 23})
+    instructions = agent_project / "AGENTS.md"
+    instructions.write_text("起始项目规则", encoding="utf-8")
     turn = 0
 
     def provider(request):
         nonlocal turn
         turn += 1
-        assert json.loads(request.content)["stream"] is True
+        payload = json.loads(request.content)
+        assert payload["stream"] is True
+        assert payload["messages"][0] == {
+            "role": "system", "content": "起始项目规则" if turn <= 2 else "修改后的项目规则",
+        }
         if turn == 1:
+            instructions.write_text("修改后的项目规则", encoding="utf-8")
             delta = {"content": "正在计算", "tool_calls": [{
                 "index": 0, "id": "calculation", "type": "function",
                 "function": {"name": tool_name, "arguments": arguments},
             }]}
             reason = "tool_calls"
-        else:
+        elif turn == 2:
             delta, reason = {"content": "## 答案 391"}, "stop"
+        else:
+            delta, reason = {"content": "继续对话"}, "stop"
         chunk = {"id": "stream", "model": "deepseek-flash", "choices": [
             {"index": 0, "delta": delta, "finish_reason": reason},
         ]}
@@ -293,8 +302,9 @@ def test_shell_streams_answer_and_shows_only_safe_tool_progress(
         auth, settings, transport=httpx.MockTransport(provider), **options,
     ))
     result = CliRunner().invoke(cli.app, ["shell", "--workspace", str(workspace), "--no-mcp"],
-                                input="计算\n/exit\n")
+                                input="计算\n继续\n/exit\n")
     assert result.exit_code == 0, (result.exception, result.output)
+    assert turn == 3 and "继续对话" in result.stdout
     assert "正在计算" in result.stdout and "答案 391" in result.stdout
     assert ("## 答案 391" in result.stdout) is not terminal
     assert "工具 calculator · 开始" in result.stderr and "工具 calculator · 完成" in result.stderr

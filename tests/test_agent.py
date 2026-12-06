@@ -279,7 +279,7 @@ def test_timeout_during_tool_batch_leaves_no_partial_tool_history(auth):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_cli_agent_displays_text_without_tool_payload(monkeypatch, auth, stream):
+def test_cli_agent_displays_text_without_tool_payload(monkeypatch, auth, stream, agent_project):
     replies = iter([
         ({"content": "正在计算\x1b[2J", "reasoning_content": "keep private", "tool_calls": [calculator_call("private_id")]},
          "tool_calls"),

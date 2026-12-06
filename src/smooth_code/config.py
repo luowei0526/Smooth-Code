@@ -144,6 +144,17 @@ def load_auth(project_root: Path) -> AuthSettings:
         raise ConfigError("无法加载 auth.json。请检查 provider、HTTPS 地址、API Key 和模型配置。") from None
 
 
+def load_agent_instructions(project_root: Path) -> str:
+    path = project_root / "AGENTS.md"
+    try:
+        content = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return ""
+    except (OSError, UnicodeError):
+        raise ConfigError(f"无法读取 {path}。请检查文件权限和 UTF-8 编码。") from None
+    return content if content.strip() else ""
+
+
 def save_github_token(project_root: Path, token: str) -> None:
     path = project_root / "auth.json"
     try:

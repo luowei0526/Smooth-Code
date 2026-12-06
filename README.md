@@ -48,6 +48,8 @@ uv run smooth-code agent --no-stream "计算 17 × 23。"
 
 `agent` 在一轮任务内保留对话上下文。连续的计算和已声明并行安全的本地读取最多四路并发。写入、命令和 MCP 调用保持顺序，每项调用都经过现有权限检查。结果按模型原始调用顺序回填。默认逐步流式显示模型正文，`--no-stream` 只显示最终回答。
 
+可在启动目录的 `AGENTS.md` 中定义主 Agent 的角色和规则。交互终端、`agent` 和 `session resume` 每轮读取一次，文件修改后下一轮生效。即使指定 `--workspace`，仍从启动目录读取。文件内容排在系统消息开头，后接显式设置的 `--system` 和当轮的动态上下文。持久会话可以在 `requests/request_*.json` 中查看实际发送的系统消息。
+
 `config.toml` 的 `[agent]` 可用 `max_steps` 限制单轮逻辑模型请求次数，用 `turn_timeout_seconds` 设置整轮期限。省略某项即取消该项上限。整轮期限覆盖模型请求、API 重试等待及工具处理。按 Ctrl+C 可中断任务，退出码为 130。
 
 ## 会话管理

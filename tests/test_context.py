@@ -279,6 +279,7 @@ def test_protected_turn_over_budget_pauses_before_network(workspace, auth, monke
 
 
 def test_context_resumes_pending_tool_batch_before_compression(workspace, auth, monkeypatch):
+    (workspace / "AGENTS.md").write_text("恢复时的项目规则", encoding="utf-8")
     manager = SessionManager(workspace)
     identifier = manager.create()
     _seed(manager, identifier, auth)
@@ -298,7 +299,11 @@ def test_context_resumes_pending_tool_batch_before_compression(workspace, auth, 
         if "response_format" in payload:
             # The recovered active tool transaction must stay outside the summary.
             assert "pending-calculator" not in payload["messages"][1]["content"]
+            assert "恢复时的项目规则" not in payload["messages"][0]["content"]
             return _response({"content": json.dumps(_summary(), ensure_ascii=False)})
+        assert payload["messages"][0]["content"].startswith(
+            "恢复时的项目规则\n\n原始系统提示\n\n以下 JSON 是当前会话的历史摘要"
+        )
         calling, done, recovered = payload["messages"][-3:]
         assert [call["id"] for call in calling["tool_calls"]] == ["already-done", "pending-calculator"]
         assert done["tool_call_id"] == "already-done" and len(done["content"]) < 4000

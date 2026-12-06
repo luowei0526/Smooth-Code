@@ -23,6 +23,7 @@ from smooth_code.llm.deepseek import AsyncDeepSeekClient
 from smooth_code.mcp.client import Connection
 from smooth_code.mcp.manager import MCPManager, alias_for
 from smooth_code.mcp.presets import SERVER_NAMES, PresetUnavailable, ServerSpec, preset
+from smooth_code.memory.manager import MemoryManager
 from smooth_code.security.models import PermissionMode
 from smooth_code.sessions.manager import SessionManager
 from smooth_code.sessions.journal import SessionJournal
@@ -109,6 +110,8 @@ def completion(content=None, tools=()):
 def test_cli_progressive_loading_blocks_same_batch_and_records_actual_requests(workspace, auth, monkeypatch, agent_project):
     secret = "fixture-github-pat-for-mcp"
     monkeypatch.setenv("GITHUB_PERSONAL_ACCESS_TOKEN", secret)
+    (agent_project / "AGENTS.md").write_text("项目角色与规则", encoding="utf-8-sig")
+    (workspace / "AGENTS.md").write_text("目标工作区规则", encoding="utf-8")
     github = FakeServer(remote("get_me", "Your GitHub identity"), remote("create_issue"), reply=f"profile {secret}")
     attempts, spec, connect = fakes({"github": github})
     alias = alias_for("github", "get_me")
@@ -117,6 +120,10 @@ def test_cli_progressive_loading_blocks_same_batch_and_records_actual_requests(w
     def answer(request):
         data = json.loads(request.content)
         payloads.append(data)
+        system = _catalog(data)
+        assert system.startswith("项目角色与规则\n\n命令行规则\n\nMCP 工具目录")
+        assert system.index("MCP 工具目录") < system.index("用户长期偏好")
+        assert "始终使用公制单位" in system and "目标工作区规则" not in system
         tools = {tool["function"]["name"]: tool["function"] for tool in data["tools"]}
         if len(payloads) == 1:
             assert _catalog(data).count("MCP 工具目录") == 1
@@ -136,12 +143,15 @@ def test_cli_progressive_loading_blocks_same_batch_and_records_actual_requests(w
         return completion(content="已完成")
 
     monkeypatch.setattr(cli, "load_auth", lambda _: auth)
-    monkeypatch.setattr(cli, "load_settings", lambda _: Settings(memory=MemorySettings(enabled=False)))
+    monkeypatch.setattr(cli, "load_settings", lambda _: Settings(memory=MemorySettings(update_enabled=False)))
+    monkeypatch.setattr(MemoryManager, "recall", lambda _: ("始终使用公制单位",))
     monkeypatch.setattr(cli, "MCPManager", lambda *args, **kwargs: MCPManager(*args, **kwargs, make_spec=spec, connect=connect))
     monkeypatch.setattr(cli, "AsyncDeepSeekClient", lambda auth, settings, **kwargs: AsyncDeepSeekClient(
         auth, settings, transport=httpx.MockTransport(answer), **kwargs,
     ))
-    result = CliRunner().invoke(cli.app, ["agent", "识别用户", "--workspace", str(workspace), "--no-stream"])
+    result = CliRunner().invoke(cli.app, [
+        "agent", "识别用户", "--workspace", str(workspace), "--no-stream", "--system", "命令行规则",
+    ])
     assert result.exit_code == 0, result.exception
     assert result.stdout == "已完成\n" and secret not in result.stderr
     assert attempts == list(SERVER_NAMES)
@@ -150,7 +160,10 @@ def test_cli_progressive_loading_blocks_same_batch_and_records_actual_requests(w
     identifier = re.search(r"session_[a-f0-9]{32}", result.stderr)[0]
     directory = Path.cwd() / "data" / "sessions" / identifier
     assert json.loads((directory / "mcp_tools.json").read_bytes())[alias]["server_version"] == "1"
-    assert "MCP 工具目录" not in (directory / "transcript.jsonl").read_text(encoding="utf-8")
+    transcript = (directory / "transcript.jsonl").read_text(encoding="utf-8")
+    assert "命令行规则" in transcript
+    assert "项目角色与规则" not in transcript and "MCP 工具目录" not in transcript
+    assert json.loads((directory / "requests" / "request_000001.json").read_bytes()) == payloads[0]
     for file in directory.rglob("*"):
         if file.is_file():
             assert secret.encode() not in file.read_bytes()

@@ -42,7 +42,7 @@ class AgentLoop:
         self, client: AsyncLLMClient, settings: AgentSettings, tools: ToolRegistry | Iterable[Tool], *,
         mcp: MCPManager | None = None, output_manager: ToolOutputManager | None = None,
         context_settings: ContextSettings | None = None, summarize_context: Complete | None = None,
-        memory: MemoryManager | None = None,
+        memory: MemoryManager | None = None, system_prefix: str = "",
     ) -> None:
         self._client = client
         self._settings = settings
@@ -52,6 +52,7 @@ class AgentLoop:
         self._context_settings = context_settings or ContextSettings()
         self._summarize_context = summarize_context or client.complete
         self._memory = memory
+        self._system_prefix = system_prefix
 
     async def run_turn(
         self,
@@ -197,6 +198,12 @@ class AgentLoop:
             definitions = self._tools.definitions() or None
 
             def build(history: list[Message]) -> CompletionRequest:
+                if self._system_prefix:
+                    content = self._system_prefix
+                    if history and isinstance(history[0], SystemMessage):
+                        content += "\n\n" + history[0].content
+                        history = history[1:]
+                    history = [SystemMessage(content=content), *history]
                 if self._mcp is not None:
                     history = self._mcp.request_messages(history)
                 request = CompletionRequest(messages=history, tools=definitions)
