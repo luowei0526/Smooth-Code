@@ -62,6 +62,7 @@ class AgentLoop:
         state: TurnState,
         stream: bool = True,
         on_text: Callable[[int, str], None] | None = None,
+        on_reasoning: Callable[[int, str], None] | None = None,
         journal: SessionJournal | None = None,
         system: SystemMessage | None = None,
         permission_mode: PermissionMode = PermissionMode.DEFAULT,
@@ -143,7 +144,7 @@ class AgentLoop:
                 async with timeout:
                     if journal is not None and prompt is None:
                         await self._recover(journal, state, retry_tool, skip_tool, check_deadline)
-                    final = await self._run(state, stream, on_text, check_deadline, journal, outputs,
+                    final = await self._run(state, stream, on_text, on_reasoning, check_deadline, journal, outputs,
                                             context, deadline, with_recall)
         except (TimeoutError, TurnTimeoutError) as error:
             if not timeout.expired() and not isinstance(error, TurnTimeoutError):
@@ -173,6 +174,7 @@ class AgentLoop:
         state: TurnState,
         stream: bool,
         on_text: Callable[[int, str], None] | None,
+        on_reasoning: Callable[[int, str], None] | None,
         check_deadline: Callable[[], None],
         journal: SessionJournal | None,
         outputs: ToolOutputManager,
@@ -219,7 +221,7 @@ class AgentLoop:
                 journal.step = state.steps
             report(Metric(category="agent_step", outcome="started"))
             if stream:
-                response = await self._stream(request, state.steps, on_text, check_deadline)
+                response = await self._stream(request, state.steps, on_text, on_reasoning, check_deadline)
             else:
                 response = await self._client.complete(request)
             check_deadline()
@@ -380,6 +382,7 @@ class AgentLoop:
         request: CompletionRequest,
         step: int,
         on_text: Callable[[int, str], None] | None,
+        on_reasoning: Callable[[int, str], None] | None,
         check_deadline: Callable[[], None],
     ) -> CompletionResponse:
         emitted = False
@@ -390,6 +393,8 @@ class AgentLoop:
                     if not emitted and on_text is not None and event.message.content:
                         on_text(step, event.message.content)
                     return event
+                if on_reasoning is not None and event.reasoning_content:
+                    on_reasoning(step, event.reasoning_content)
                 if on_text is not None and event.content:
                     on_text(step, event.content)
                     emitted = True

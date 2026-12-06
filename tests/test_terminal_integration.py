@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -234,6 +235,9 @@ def test_team_event_wakes_main_agent_and_restores_prompt_draft(workspace, monkey
         attempts = 0
         default_buffer = SimpleNamespace(document=draft)
 
+        def __init__(self, *, lexer):
+            assert lexer.lex_document(draft)(0) == [("ansibrightblue", draft.lines[0])]
+
         async def prompt_async(self, _, *, default):
             self.attempts += 1
             if self.attempts == 1:
@@ -249,6 +253,7 @@ def test_team_event_wakes_main_agent_and_restores_prompt_draft(workspace, monkey
     async def agent(prompt, stream, system, path, mode, identifier, *, teams, team_event=None, **options):
         calls.append((prompt, mode, teams, team_event))
 
+    monkeypatch.delenv("NO_COLOR", raising=False)
     monkeypatch.setattr(cli, "PromptSession", Reader)
     monkeypatch.setattr(cli, "_agent", agent)
     asyncio.run(cli._shell(workspace, False, True))
@@ -257,14 +262,17 @@ def test_team_event_wakes_main_agent_and_restores_prompt_draft(workspace, monkey
     assert calls[1][1] is PermissionMode.PLAN and calls[1][3] == "team_test:1"
 
 
-@pytest.mark.parametrize("terminal", [False, True])
+@pytest.mark.parametrize(("terminal", "no_color"), [(False, False), (True, False), (True, True)])
 def test_shell_streams_answer_and_shows_only_safe_tool_progress(
-    workspace, auth, monkeypatch, agent_project, terminal, empty_skill_catalog,
+    workspace, auth, monkeypatch, agent_project, terminal, no_color, empty_skill_catalog,
 ):
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    if no_color:
+        monkeypatch.setenv("NO_COLOR", "1")
     if terminal:
         console = cli.Console
         monkeypatch.setattr(cli, "Console", lambda **options: console(
-            force_terminal=True, force_interactive=True, **options,
+            force_terminal=True, force_interactive=True, color_system="256", **options,
         ))
     tool_name = "calculator"
     arguments = json.dumps({"operation": "multiply", "a": 17, "b": 23})
@@ -282,9 +290,12 @@ def test_shell_streams_answer_and_shows_only_safe_tool_progress(
         }
         if turn == 1:
             instructions.write_text("修改后的项目规则", encoding="utf-8")
-            delta = {"content": "正在计算", "tool_calls": [{
+            delta = {"content": "正在计算", "reasoning_content": "再计算\x1b[2J", "tool_calls": [{
                 "index": 0, "id": "calculation", "type": "function",
                 "function": {"name": tool_name, "arguments": arguments},
+            }, {
+                "index": 1, "id": "division", "type": "function",
+                "function": {"name": tool_name, "arguments": '{"operation":"divide","a":1,"b":0}'},
             }]}
             reason = "tool_calls"
         elif turn == 2:
@@ -294,7 +305,11 @@ def test_shell_streams_answer_and_shows_only_safe_tool_progress(
         chunk = {"id": "stream", "model": "deepseek-flash", "choices": [
             {"index": 0, "delta": delta, "finish_reason": reason},
         ]}
-        return httpx.Response(200, text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
+        prefix = ""
+        if turn == 1:
+            reasoning = chunk | {"choices": [{"index": 0, "delta": {"reasoning_content": "先检查条件，"}}]}
+            prefix = f"data: {json.dumps(reasoning)}\n\n"
+        return httpx.Response(200, text=f"{prefix}data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
 
     monkeypatch.setattr(cli, "load_auth", lambda _: auth)
     monkeypatch.setattr(cli, "load_settings", lambda _: Settings(memory=MemorySettings(enabled=False)))
@@ -304,11 +319,28 @@ def test_shell_streams_answer_and_shows_only_safe_tool_progress(
     result = CliRunner().invoke(cli.app, ["shell", "--workspace", str(workspace), "--no-mcp"],
                                 input="计算\n继续\n/exit\n")
     assert result.exit_code == 0, (result.exception, result.output)
-    assert turn == 3 and "继续对话" in result.stdout
-    assert "正在计算" in result.stdout and "答案 391" in result.stdout
-    assert ("## 答案 391" in result.stdout) is not terminal
-    assert "工具 calculator · 开始" in result.stderr and "工具 calculator · 完成" in result.stderr
-    assert arguments not in result.stderr and "calculator" not in result.stdout
+    ansi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+    stdout, stderr, combined = (ansi.sub("", output) for output in (result.stdout, result.stderr, result.output))
+    assert turn == 3 and "继续对话" in stdout
+    assert "正在计算" in stdout and "答案 391" in stdout
+    assert ("## 答案 391" in stdout) is not terminal
+    assert "工具 calculator · 开始" in stderr and "工具 calculator · 完成" in stderr
+    assert "工具 calculator · 失败" in stderr
+    assert arguments not in stderr and "calculator" not in stdout
+    reasoning = "先检查条件，再计算\\x1b[2J"
+    assert reasoning not in stdout
+    if terminal:
+        assert f"{reasoning}\n" in stderr
+        assert combined.index(reasoning) < combined.index("正在计算") < combined.index("工具 calculator · 开始")
+    else:
+        assert reasoning not in stderr
+    if terminal and not no_color:
+        assert "\x1b[38;5;214m先检查条件，" in result.stderr
+        assert "\x1b[32m工具 calculator · 开始" in result.stderr
+        assert "\x1b[32m工具 calculator · 完成" in result.stderr
+        assert "\x1b[31m工具 calculator · 失败" in result.stderr
+    else:
+        assert "\x1b[" not in result.stderr
 
 
 def test_manual_compaction_overrides_threshold_without_appending_a_turn(workspace, auth, monkeypatch, agent_project):

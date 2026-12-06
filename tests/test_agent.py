@@ -45,6 +45,7 @@ def answer(http_request, message, finish_reason):
 @pytest.mark.parametrize("stream", [False, True])
 def test_calculator_batches_and_reasoning_round_trip(auth, stream):
     payloads = []
+    events = []
     replies = iter([
         ({"content": "先计算", "reasoning_content": "保留推理", "tool_calls": [
             calculator_call("product"), calculator_call("difference", operation="subtract", a=50, b=8),
@@ -53,24 +54,40 @@ def test_calculator_batches_and_reasoning_round_trip(auth, stream):
         ({"content": "结果是 433。"}, "stop"),
     ])
 
+    class ObservedStream(httpx.AsyncByteStream):
+        def __init__(self, body):
+            self.body = body
+
+        async def __aiter__(self):
+            separator = b"\n\ndata: "
+            keep_alive, chunk, rest = self.body.split(separator, 2)
+            yield keep_alive + separator + chunk + b"\n\n"
+            assert events == [("reasoning", 1, "保留推理"), ("text", 1, "先计算")]
+            yield b"data: " + rest
+
     def respond(request):
         payloads.append(json.loads(request.content))
-        return answer(request, *next(replies))
+        response = answer(request, *next(replies))
+        if stream and len(payloads) == 1:
+            return httpx.Response(200, stream=ObservedStream(response.content))
+        return response
 
-    events = []
     state = TurnState(messages=[SystemMessage(content="用中文回答。")])
 
     async def run():
         async with AsyncDeepSeekClient(auth, LLMSettings(), transport=httpx.MockTransport(respond)) as client:
             agent = AgentLoop(client, AgentSettings(), [CALCULATOR])
             return await agent.run_turn("计算 17 × 23 加上 50 − 8。", state=state, stream=stream,
-                                        on_text=lambda step, text: events.append((step, text)))
+                                        on_text=lambda step, text: events.append(("text", step, text)),
+                                        on_reasoning=lambda step, text: events.append(("reasoning", step, text)))
 
     response = asyncio.run(run())
     assert state.status is TurnStatus.SUCCEEDED
     assert state.steps == 3
     assert response.message.content == "结果是 433。"
-    assert events == ([(1, "先计算"), (3, "结果是 433。")] if stream else [])
+    assert events == ([
+        ("reasoning", 1, "保留推理"), ("text", 1, "先计算"), ("text", 3, "结果是 433。"),
+    ] if stream else [])
     assert payloads[0]["tools"][0]["function"]["name"] == "calculator"
     assert "tool_choice" not in payloads[0]
     assert payloads[1]["messages"][2]["reasoning_content"] == "保留推理"
@@ -310,6 +327,24 @@ def test_cli_agent_ctrl_c(monkeypatch):
     result = CliRunner().invoke(cli.app, ["agent", "hello"])
     assert result.exit_code == 130
     assert "已中断" in result.stderr
+
+
+def test_cli_agent_finishes_reasoning_line_on_interrupt(monkeypatch, auth, agent_project, empty_skill_catalog):
+    console = cli.Console
+    monkeypatch.setattr(cli, "Console", lambda **options: console(
+        force_terminal=True, no_color=True, **options,
+    ))
+    monkeypatch.setattr(cli, "load_auth", lambda _: auth)
+
+    async def interrupt(self, prompt, *, on_reasoning, **options):
+        on_reasoning(1, "正在思考")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(AgentLoop, "run_turn", interrupt)
+    result = CliRunner().invoke(cli.app, ["agent", "compute", "--no-session", "--no-mcp"])
+    assert result.exit_code == 130
+    assert result.stdout == ""
+    assert result.stderr == "正在思考\n已中断。\n"
 
 
 def test_cli_workspace_tools_are_selectable_and_return_results(monkeypatch, auth, empty_skill_catalog):

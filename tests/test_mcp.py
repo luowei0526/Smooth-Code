@@ -192,7 +192,7 @@ def test_shell_saves_github_token_and_uses_it_on_next_turn(
     inputs = iter((f" {secret} ", ""))
 
     class Reader:
-        def __init__(self, *, history=None):
+        def __init__(self, *, history=None, lexer=None):
             self.history = history
 
         async def prompt_async(self, _prompt, *, is_password=False, default=None):

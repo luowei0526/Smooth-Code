@@ -12,6 +12,7 @@ import typer
 from prompt_toolkit import PromptSession
 from prompt_toolkit.document import Document
 from prompt_toolkit.history import DummyHistory
+from prompt_toolkit.lexers import SimpleLexer
 from prompt_toolkit.patch_stdout import patch_stdout
 from rich.console import Console
 from rich.live import Live
@@ -153,6 +154,7 @@ async def _agent(
     stdout = Console()
     stderr = Console(stderr=True)
     last_step = 0
+    last_console = stdout
     line_open = False
     markdown_chunks: list[str] = []
     live: Live | None = None
@@ -160,11 +162,16 @@ async def _agent(
     def render_markdown() -> Markdown:
         return Markdown("".join(markdown_chunks), hyperlinks=False)
 
-    def emit(step: int, text: str) -> None:
-        nonlocal last_step, line_open, live
-        if last_step != step:
+    def begin_output(step: int, console: Console) -> None:
+        nonlocal last_step, last_console
+        if last_step != step or last_console is not console:
             finish_line()
         last_step = step
+        last_console = console
+
+    def emit(step: int, text: str) -> None:
+        nonlocal line_open, live
+        begin_output(step, stdout)
         safe_text = terminal_text(text, multiline=True)
         if stdout.is_terminal and stdout.is_interactive:
             markdown_chunks.append(safe_text)
@@ -178,6 +185,13 @@ async def _agent(
         stdout.print(Text(safe_text), end="", soft_wrap=True)
         line_open = not text.endswith("\n")
 
+    def emit_reasoning(step: int, text: str) -> None:
+        nonlocal line_open
+        begin_output(step, stderr)
+        safe_text = terminal_text(text, multiline=True)
+        stderr.print(Text(safe_text, style="orange1"), end="", soft_wrap=True)
+        line_open = not text.endswith("\n")
+
     def finish_line() -> None:
         nonlocal line_open, live
         if live is not None:
@@ -187,7 +201,7 @@ async def _agent(
             stdout.print(render_markdown())
         markdown_chunks.clear()
         if line_open:
-            stdout.print()
+            last_console.print()
             line_open = False
 
     def display(metric: Metric) -> None:
@@ -196,8 +210,9 @@ async def _agent(
         finish_line()
         label = {"started": "开始", "succeeded": "完成", "failed": "失败", "cancelled": "取消",
                  "blocked": "阻止"}[metric.outcome]
+        style = {"started": "green", "succeeded": "green", "failed": "red"}.get(metric.outcome, "")
         elapsed = f" · {metric.elapsed_ms} ms" if metric.elapsed_ms is not None else ""
-        stderr.print(Text(f"工具 {metric.label} · {label}{elapsed}"))
+        stderr.print(Text(f"工具 {metric.label} · {label}{elapsed}", style=style))
 
     state = TurnState()
     try:
@@ -303,6 +318,7 @@ async def _agent(
                     )
                     final = await loop.run_turn(
                         prompt, state=state, stream=stream, on_text=emit, journal=journal, system=system_message,
+                        on_reasoning=emit_reasoning if stream and stderr.is_terminal else None,
                         permission_mode=mode, retry_tool=retry_tool, skip_tool=skip_tool,
                         team_event=team_event,
                     )
@@ -484,7 +500,8 @@ async def _shell(workspace: Path | None, stream: bool, no_mcp: bool) -> None:
         mode = load_settings(project).permissions.mode
     active: str | None = None
     terminal = sys.stdin.isatty() and sys.stdout.isatty()
-    reader = PromptSession() if terminal else None
+    lexer = None if console.no_color else SimpleLexer("ansibrightblue")
+    reader = PromptSession(lexer=lexer) if terminal else None
     team_output: list[str] = []
     foreground = False
 
