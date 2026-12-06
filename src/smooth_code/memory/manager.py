@@ -252,6 +252,9 @@ class MemoryManager:
                 logger.warning("Long-term memory analysis exceeds the input budget.")
                 return
         response = await complete(request)
+        if response.finish_reason == "length":
+            logger.warning("Long-term memory analysis reached the output limit (%d tokens).", limit)
+            return
         if response.finish_reason != "stop" or response.message.tool_calls:
             raise MemoryStoreError("记忆分析没有返回完整结果。")
         proposal = _Proposal.model_validate_json(response.message.content or "")

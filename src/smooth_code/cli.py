@@ -327,7 +327,7 @@ async def _agent(
                     finish_line()
                     if (memory is not None and journal is not None and settings.memory.update_enabled
                             and mode is not PermissionMode.PLAN):
-                        output_limit = min(1024, settings.llm.max_output_tokens or 1024)
+                        output_limit = min(16384, settings.llm.max_output_tokens or 16384)
                         if client.context_window is not None:
                             output_limit = min(output_limit, max(1, client.context_window // 8))
                         await memory.update(

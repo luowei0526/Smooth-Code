@@ -40,12 +40,12 @@ def homes(monkeypatch):
             yield projects[0], projects[1], profile / "SmoothCode" / "data"
 
 
-def _response(content=None, *, calls=None):
+def _response(content=None, *, calls=None, finish_reason=None):
     message = {"role": "assistant", "content": content}
     if calls:
         message["tool_calls"] = calls
     return httpx.Response(200, json={"id": "reply", "model": "deepseek-flash", "choices": [{
-        "index": 0, "message": message, "finish_reason": "tool_calls" if calls else "stop",
+        "index": 0, "message": message, "finish_reason": finish_reason or ("tool_calls" if calls else "stop"),
     }]})
 
 
@@ -286,6 +286,41 @@ def test_memory_analysis_failures_preserve_success_and_skip_unsafe_updates(homes
     assert storage.read_json(directory / "state.json")["status"] == "succeeded"
     audit = [row for row in storage.read_lines(directory / "events.jsonl") if row["kind"] == "memory_update_request"]
     assert len(audit) == 1 and credential.encode() not in (directory / "requests" / audit[0]["file"]).read_bytes()
+
+
+@pytest.mark.parametrize("configured_limit, expected_limit", [(None, 4096), (1024, 1024)])
+def test_memory_analysis_output_limit(homes, auth, monkeypatch, configured_limit, expected_limit):
+    project, _, _ = homes
+    facts = [f"第 {index} 个模块遵循各自的蓝色接口规范。" for index in range(8)]
+    reply = "\n".join(facts)
+    limits = []
+
+    def provider(request):
+        payload = json.loads(request.content)
+        data = _analysis(payload)
+        if data is None:
+            return _response(reply)
+        limits.append(payload["max_tokens"])
+        changes = [_proposal(data, "project", fact, fact, role="assistant") for fact in facts]
+        if payload["max_tokens"] <= 1024:
+            # Even a complete-looking subset must not be applied after truncation.
+            partial = json.dumps({"operations": changes[:1]}, ensure_ascii=False)
+            return _response(partial, finish_reason="length")
+        return _update(*changes)
+
+    _mock(monkeypatch, auth, provider, Settings(llm=LLMSettings(max_output_tokens=configured_limit)))
+    result = _run(project, "检查项目接口规范")
+    assert result.exit_code == 0 and result.stdout == reply + "\n"
+    assert limits == [expected_limit]
+    directory = _session(result)
+    assert storage.read_json(directory / "state.json")["status"] == "succeeded"
+    entries = MemoryManager(project, storage_project=Path.cwd()).show(Scope.PROJECT)
+    if configured_limit is None:
+        assert [entry.text for entry in entries] == facts[::-1]
+        assert "reached the output limit" not in result.stderr
+    else:
+        assert entries == ()
+        assert "Long-term memory analysis reached the output limit (1024 tokens)." in result.stderr
 
 
 def test_memory_clear_invalidates_an_inflight_update(homes, auth, monkeypatch):
