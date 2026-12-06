@@ -91,6 +91,41 @@ def test_invalid_team_graph(deps):
         Plan.model_validate(_plan(*deps))
 
 
+@pytest.mark.parametrize("denied, read_only", [(False, False), (True, False), (False, True)])
+def test_team_command_permissions(repo, auth, monkeypatch, denied, read_only):
+    audit = repo.parent / "audit"
+    audit.mkdir()
+    settings = Settings.model_validate({"permissions": {"command_denylist": ["git"] if denied else []}})
+    results = []
+
+    def answer(purpose, request):
+        assert purpose == "team_worker"
+        payload = json.loads(request.content)
+        names = {tool["function"]["name"] for tool in payload["tools"]}
+        assert ("RunCommand" in names) is not read_only
+        last = payload["messages"][-1]
+        if read_only:
+            return _response("done")
+        if last["role"] != "tool":
+            return _response(tool="RunCommand", arguments={"executable": "git", "args": ["rev-parse", "--is-inside-work-tree"]})
+        results.append(json.loads(last["content"]))
+        return _response("done")
+
+    _mock(monkeypatch, auth, answer, settings=settings)
+    actors = actor_module.Actors(auth, settings, team_cli.TokenCounter(None), ())
+    assert asyncio.run(actors.work(repo, audit, "check the command", read_only=read_only)) == "done"
+    if read_only:
+        assert not results
+    else:
+        result, = results
+        assert result["ok"] is not denied
+        if denied:
+            assert result["error"] == "command_blocked"
+            assert result["result"] == "此命令在黑名单中，不允许执行！"
+        else:
+            assert result["result"]["stdout"].splitlines() == ["true"]
+
+
 def test_all_ready_tasks_run_concurrently_with_fixed_roster(repo, auth, monkeypatch):
     draft = _plan(*([()] * 10), tuple(f"task_{index:03}" for index in range(1, 10)))
     draft["tasks"][-1]["task_id"] = "task_1000"

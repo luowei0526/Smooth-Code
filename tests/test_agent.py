@@ -351,6 +351,7 @@ def test_cli_workspace_tools_are_selectable_and_return_results(monkeypatch, auth
     expected = {
         "calculator", "ReadFile", "WriteFile", "EditFile", "ListDirectory",
         "SearchFiles", "SearchText", "RunCommand", "ReadToolOutput",
+        "GitStatus", "GitDiff", "FindDefinition", "FindReferences", "GetDiagnostics",
     }
 
     def respond(request):

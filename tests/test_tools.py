@@ -1,5 +1,7 @@
 import asyncio
 import json
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -151,6 +153,161 @@ def test_search_marks_result_truncation(workspace_dir):
     assert result["truncated"] is True
 
 
+@pytest.mark.parametrize("backend", ["rg", "python"])
+def test_search_filters_context_and_pagination(workspace_dir, monkeypatch, backend):
+    from smooth_code.tools import search
+
+    if backend == "python":
+        monkeypatch.setattr(search, "find_rg", lambda: None)
+    elif search.find_rg() is None:
+        pytest.skip("ripgrep unavailable")
+    (workspace_dir / ".gitignore").write_text("ignored.py\nsub/*.py\n!sub/keep.py\n", encoding="utf-8")
+    (workspace_dir / "sub").mkdir()
+    for name in ("a.py", "b.py", "ignored.py", ".hidden.py", "sub/ignored.py", "sub/keep.py"):
+        (workspace_dir / name).write_text("before\nneedle42\nafter\nneedle43\n", encoding="utf-8")
+    registry = create_tool_registry(workspace_dir)
+    query = {"query": r"needle\d+", "regex": True, "include": ["**/*.py"], "exclude": ["b.py"], "context": 1, "limit": 1}
+    first = invoke(registry, "SearchText", **query)["result"]
+    assert first["matches"][0]["context"] == [{"line": 1, "text": "before"}, {"line": 3, "text": "after"}]
+    rows = list(first["matches"])
+    while first["truncated"]:
+        first = invoke(registry, "SearchText", **query, cursor=first["next_cursor"])["result"]
+        rows.extend(first["matches"])
+    assert [(row["path"], row["line"]) for row in rows] == [
+        ("a.py", 2), ("a.py", 4), ("sub/keep.py", 2), ("sub/keep.py", 4),
+    ]
+    page = invoke(registry, "SearchFiles", pattern="**/*.py", limit=1)["result"]
+    assert page["files"] == ["a.py"]
+    assert invoke(registry, "SearchFiles", pattern="**/*.py", cursor=page["next_cursor"])["result"]["files"] == [
+        "b.py", "sub/keep.py",
+    ]
+    assert invoke(registry, "SearchFiles", pattern="*", limit=1, cursor=page["next_cursor"])["error"] == "invalid_cursor"
+    files = invoke(registry, "SearchFiles", pattern="**/*.py", include_hidden=True, include_ignored=True)["result"]["files"]
+    assert ".hidden.py" in files and "ignored.py" in files
+    assert invoke(registry, "SearchText", query="(", regex=True)["error"] == "invalid_regex"
+
+
+def test_read_only_git_tools_in_plan_mode(workspace_dir):
+    git = shutil.which("git")
+    if git is None:
+        pytest.skip("Git unavailable")
+
+    def run(*args):
+        subprocess.run([git, *args], cwd=workspace_dir, check=True, capture_output=True)
+
+    run("init")
+    (workspace_dir / "a.txt").write_text("staged\n", encoding="utf-8")
+    run("add", "a.txt")
+    (workspace_dir / "a.txt").write_text("unstaged\n", encoding="utf-8")
+    (workspace_dir / "private.txt").write_text("private\n", encoding="utf-8")
+    (workspace_dir / "auth.json").write_text("sensitive\n", encoding="utf-8")
+    registry = create_tool_registry(workspace_dir, permission_mode=PermissionMode.PLAN)
+    result = invoke(registry, "GitStatus")["result"]
+    assert result["staged"] == [{"path": "a.txt", "status": "A"}]
+    assert result["unstaged"] == [{"path": "a.txt", "status": "M"}]
+    assert result["untracked"] == ["private.txt"]
+    assert "+staged" in invoke(registry, "GitDiff", scope="staged")["result"]["diff"]
+    assert "+unstaged" in invoke(registry, "GitDiff", path="a.txt")["result"]["diff"]
+    assert invoke(registry, "GitDiff", path="auth.json")["error"] == "excluded_path"
+
+
+def test_batch_edits_validate_original_ranges_and_preserve_crlf(workspace_dir):
+    source = workspace_dir / "code.txt"
+    source.write_bytes(b"alpha\r\nbeta\r\ngamma\r\n")
+    registry = create_tool_registry(workspace_dir, permission_mode=PermissionMode.TRUST)
+    batch = [{"old_text": "alpha", "new_text": "new\nalpha"}, {"old_text": "gamma", "new_text": "delta"}]
+    first = invoke(registry, "EditFile", path=source.name, edits=[*batch, {"old_text": "missing", "new_text": ""}])
+    assert first["error"] == "text_not_found" and first["result"]["edit"] == 3
+    overlap = invoke(registry, "EditFile", path=source.name, edits=[batch[0], {"old_text": "alpha\nbeta", "new_text": ""}])
+    assert overlap["error"] == "overlapping_edits"
+    assert source.read_bytes() == b"alpha\r\nbeta\r\ngamma\r\n"
+    assert invoke(registry, "EditFile", path=source.name, edits=batch)["result"]["replacements"] == 2
+    assert source.read_bytes() == b"new\r\nalpha\r\nbeta\r\ndelta\r\n"
+
+
+def test_python_navigation_uses_static_src_layout(workspace_dir):
+    (workspace_dir / "src").mkdir()
+    (workspace_dir / "src" / "module.py").write_text("def helper():\n    return 1\nraise RuntimeError()\n", encoding="utf-8")
+    (workspace_dir / "main.py").write_text("from module import helper\nhelper()\n", encoding="utf-8")
+    (workspace_dir / "broken.py").write_text("def broken(\n", encoding="utf-8")
+    registry = create_tool_registry(workspace_dir, permission_mode=PermissionMode.PLAN)
+    result = invoke(registry, "FindDefinition", path="main.py", line=2, column=2)
+    assert result["result"]["locations"] == [{"path": "src/module.py", "line": 1, "column": 5, "name": "helper"}]
+    result = invoke(registry, "FindReferences", path="src/module.py", line=1, column=5)
+    assert any((item["path"], item["line"]) == ("main.py", 2) for item in result["result"]["locations"])
+    errors = invoke(registry, "GetDiagnostics", path="broken.py")["result"]["diagnostics"]
+    assert errors and errors[0]["path"] == "broken.py"
+    assert invoke(registry, "FindDefinition", path="main.py", line=99, column=2)["error"] == "invalid_position"
+
+
+def test_command_archive_keeps_tail_and_redacts(workspace_dir):
+    output = workspace_dir.parent / "output"
+    output.mkdir()
+    secret = "secret-test-only-value"
+    registry = create_tool_registry(workspace_dir, output_directory=output, permission_mode=PermissionMode.TRUST,
+                                    secrets=(secret,))
+    script = f"print('x' * (4*1024*1024 + 4096)); print('{secret} last-line')"
+    result = invoke(registry, "RunCommand", executable="python", args=["-c", script])["result"]
+    assert result["stdout_archive_truncated"] and "last-line" in result["stdout"]
+    path = output / result["stdout_path"]
+    assert path.stat().st_size <= 4 * 1024 * 1024
+    assert secret not in path.read_text(encoding="utf-8")
+    tail = invoke(registry, "ReadToolOutput", path=path.name, query="last-line")["result"]
+    assert tail["matches"]
+
+
+@pytest.mark.parametrize("executable", ["rm", "powershell", "cmd"])
+def test_recursive_delete_protects_workspace_ancestors(workspace_dir, monkeypatch, executable):
+    async def must_not_launch(*args, **kwargs):
+        raise AssertionError("destructive command reached execution")
+
+    monkeypatch.setattr("smooth_code.tools.commands._run_process", must_not_launch)
+    target = str(workspace_dir.parent)
+    args = {"rm": ["-r", target], "powershell": ["-Command", f'Remove-Item -LiteralPath "{target}" -Recurse'],
+            "cmd": ["/c", f'rd /s "{target}"']}[executable]
+    registry = create_tool_registry(workspace_dir, permission_mode=PermissionMode.TRUST)
+    result = invoke(registry, "RunCommand", executable=executable, args=args)
+    assert result == {"ok": False, "error": "command_blocked", "result": "此命令在黑名单中，不允许执行！"}
+
+
+def test_batch_edit_detects_concurrent_change_before_replacing(workspace_dir, monkeypatch):
+    from smooth_code.tools.workspace import Workspace
+
+    source = workspace_dir / "code.txt"
+    source.write_text("original", encoding="utf-8")
+    original = Workspace.snapshot
+    snapshots = 0
+
+    def change_on_recheck(workspace, target):
+        nonlocal snapshots
+        snapshots += 1
+        if snapshots == 2:
+            target.write_text("changed by user", encoding="utf-8")
+        return original(workspace, target)
+
+    monkeypatch.setattr(Workspace, "snapshot", change_on_recheck)
+    registry = create_tool_registry(workspace_dir, permission_mode=PermissionMode.TRUST)
+    result = invoke(registry, "EditFile", path=source.name, edits=[{"old_text": "original", "new_text": "agent"}])
+    assert result["error"] == "edit_target_changed"
+    assert source.read_text(encoding="utf-8") == "changed by user"
+
+
+def test_timeout_cleans_descendant_after_parent_exits(workspace_dir):
+    marker = workspace_dir / "descendant-ran"
+    wait_and_write = "import time,pathlib; time.sleep(2); pathlib.Path('descendant-ran').touch()"
+    spawn = ("import subprocess,sys; subprocess.Popen([sys.executable, '-c', sys.argv[1]]); "
+             "print('spawned', flush=True)")
+
+    async def run():
+        with pytest.raises(ToolInputError, match="command_timeout") as stopped:
+            await _run_process(sys.executable, ["-c", spawn, wait_and_write], workspace_dir, 0.7)
+        assert "spawned" in stopped.value.result["stdout"]
+        await asyncio.sleep(2)
+        assert not marker.exists()
+
+    asyncio.run(run())
+
+
 def test_direct_and_recursive_paths_cannot_follow_external_links(workspace_dir):
     outside = workspace_dir.parent / "outside"
     outside.mkdir()
@@ -212,26 +369,24 @@ def test_local_command_failure_and_timeout(workspace_dir):
 
 
 def test_cancelled_command_closes_the_process_transport(workspace_dir, monkeypatch):
-    from smooth_code.tools import commands
-
     async def run():
         started = asyncio.Event()
         children = []
-        original = commands._CommandOutput.connection_made
+        original = asyncio.create_subprocess_exec
 
-        def remember(self, transport):
-            original(self, transport)
-            children.append(transport)
+        async def remember(*args, **kwargs):
+            process = await original(*args, **kwargs)
+            children.append(process)
             started.set()
+            return process
 
-        monkeypatch.setattr(commands._CommandOutput, "connection_made", remember)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", remember)
         task = asyncio.create_task(_run_process(sys.executable, ["-c", "import time; time.sleep(30)"],
                                                 workspace_dir, 10))
         await asyncio.wait_for(started.wait(), timeout=5)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, timeout=5)
-        assert children[0].get_returncode() is not None
-        assert children[0].is_closing()
+        assert children[0].returncode is not None
 
     asyncio.run(run())

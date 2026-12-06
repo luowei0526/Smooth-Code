@@ -93,14 +93,26 @@ uv run smooth-code agent --workspace 'D:\Projects\my-project' '找出 README 中
 | `calculator` | 对两个数字进行加、减、乘、除，使用双精度浮点数 |
 | `ReadFile` | 分页读取 UTF-8 文本，行号从 1 开始 |
 | `WriteFile` | 在已有目录中创建 UTF-8 文件，传 `overwrite=true` 可覆盖 |
-| `EditFile` | 替换一次唯一匹配的文本，保留未编辑部分和换行 |
+| `EditFile` | 替换唯一匹配的文本，或用 `edits` 一次提交同一文件内最多 20 处精确替换 |
 | `ListDirectory` | 列出直接子项的名称和类型 |
-| `SearchFiles` | 使用相对 glob 查找文件，`**` 可匹配任意目录深度 |
-| `SearchText` | 搜索字面文本，返回路径、行号和匹配预览 |
-| `RunCommand` | 执行受审查的 Python 版本查询，返回 stdout、stderr 和退出码 |
+| `SearchFiles` | 使用相对 glob 查找文件，支持过滤和分页 |
+| `SearchText` | 搜索字面文本或正则，返回路径、行号、匹配预览和可选上下文 |
+| `GitStatus` | 只读查看本地 Git 已暂存、未暂存和未跟踪文件 |
+| `GitDiff` | 只读查看工作区或暂存区差异，可限定文件或目录 |
+| `FindDefinition` / `FindReferences` | 对工作区中的 Python 文件执行静态定义与引用查询 |
+| `GetDiagnostics` | 获取工作区中单个 Python 文件的语法诊断 |
+| `RunCommand` | 执行通过权限检查的本地程序，返回 stdout、stderr 和退出码 |
 | `ReadToolOutput` | 按行、字符偏移或关键词读取本次运行归档的工具结果 |
 
-目录和搜索工具最多返回 100 项。文件读取每页默认 200 行，最多返回 64 KiB 的完整文本行。命令清单接受 `python --version` 和 `python -V`，使用 Smooth Code 当前的解释器。命令检查和路径检查在所有模式下生效。
+目录工具最多返回 100 项，搜索默认每页返回 100 项。搜索支持相对于搜索目录的 glob，通过 `include` 和 `exclude` 过滤结果。目录搜索默认跳过隐藏文件和工作区 `.gitignore` 忽略的路径，可用 `include_hidden` 或 `include_ignored` 调整，工作区保护规则始终生效。结果有 `next_cursor` 时，将其作为下一次调用的 `cursor` 并保留原查询条件。`SearchText` 默认字面匹配，设置 `regex: true` 使用正则，`context` 可返回命中行前后各最多 5 行。
+
+搜索优先使用随平台安装轮提供的 ripgrep，其次使用系统 `PATH` 中的 `rg`，最后使用 Python 搜索。Agent 从安装位置加载随包二进制，搜索范围仍是当前工作区。运行搜索无需下载。用 `uv run --no-sync python scripts/build_rg_wheel.py win_amd64` 可构建 Windows x64 安装轮。脚本也支持 Windows ARM64、Linux x64/ARM64 和 macOS x64/ARM64 的平台标签。所有安装轮均可在同一构建主机生成。
+
+文件读取每页默认 200 行，最多返回 64 KiB 的完整文本行。批量编辑用 `edits` 提交一组 `old_text` 和 `new_text`，各项基于原始文件匹配。全部匹配唯一且范围不重叠时才写入。Git 只读工具在 Plan 模式中也可用，且无需 MCP。`GitDiff` 默认查看未暂存差异，使用 `scope: "staged"` 查看暂存区。Python 导航接收从 1 开始的行、列坐标，处理 `.py` 与 `.pyi` 文件。静态分析不会执行项目源码，动态引用结果可能不完整。
+
+`RunCommand` 用 `executable` 指定程序、用 `args` 逐项传参。例如 `{"executable":"git","args":["status","--short"]}` 或 `{"executable":"python","args":["-m","pytest","-q"]}`。`cwd` 默认是工作区根目录，`timeout_seconds` 默认是 30 秒。工具直接启动单个程序，参数不会被解析为管道、重定向或命令串联。Windows 直接启动 `.exe` 或 `.com` 文件。`python` 和 `python.exe` 使用 Smooth Code 当前的解释器。工作区检查限定命令的起始目录，子进程按当前操作系统用户权限运行。
+
+对于可静态识别的直接递归删除，权限检查会拦截针对文件系统根目录、工作区根目录及其上级的操作。动态命令或脚本仍按原有权限模式处理。命令超时或取消时会清理进程树。长命令输出保留首尾预览，并通过 `stdout_path` 或 `stderr_path` 提供可用 `ReadToolOutput` 查看且已脱敏的归档。每个输出流的归档上限为 4 MiB。
 
 ## 工具输出归档
 
@@ -128,11 +140,13 @@ uv run smooth-code agent --permission-mode plan '审阅项目结构并给出修�
 
 | 模式 | 工具行为 |
 | --- | --- |
-| `default` | 自动允许计算、读取、版本查询及仅创建新文件。覆盖和编辑需要确认 |
-| `plan` | 允许计算、读取和版本查询，拒绝所有写入，包括已有永久授权的写入 |
+| `default` | 自动允许计算、读取、Python 版本查询及仅创建新文件。普通命令、覆盖和编辑需要既有永久授权或交互确认 |
+| `plan` | 允许计算、读取和 Python 版本查询，拒绝普通命令和所有写入，包括已永久授权的调用 |
 | `trust` | 自动允许通过命令和路径检查的操作 |
 
 终端确认显示工具、目标和参数。选择 `a` 允许一次、`p` 永久允许或 `d` 拒绝。较长参数可用 `v` 展开。Windows 上按单键选择，其他终端输入选项后按 Enter。确认等待计入整轮时限，无交互终端时需要确认的调用会被拒绝。
+
+命令黑名单优先于所有模式和永久授权。内置条目包括 `format`、`diskpart`、`mkfs`、`mkfs.*`、`shutdown`、`reboot`、`poweroff` 和 `halt`。在 `config.toml` 的 `[permissions]` 段设置 `command_denylist = ["example.exe"]` 可以追加程序名。匹配忽略大小写和 Windows 后缀，并检查直接请求的名称及解析后的文件名。普通 Agent 和团队工作 Agent 使用同一份规则。黑名单的检查范围是 Agent 直接启动的程序。
 
 永久授权只匹配同一工作区、工具、操作、目标及参数。规则指纹保存在当前用户的 `SmoothCode/permissions/rules.sqlite3`，Windows 使用 `%LOCALAPPDATA%`，其他平台使用 `$XDG_CONFIG_HOME` 或 `~/.config`。用户可在 Smooth Code 关闭后移除该数据库以清除永久授权。
 

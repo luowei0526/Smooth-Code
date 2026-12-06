@@ -288,7 +288,7 @@ def test_memory_analysis_failures_preserve_success_and_skip_unsafe_updates(homes
     assert len(audit) == 1 and credential.encode() not in (directory / "requests" / audit[0]["file"]).read_bytes()
 
 
-@pytest.mark.parametrize("configured_limit, expected_limit", [(None, 4096), (1024, 1024)])
+@pytest.mark.parametrize("configured_limit, expected_limit", [(None, 16384), (1024, 1024)])
 def test_memory_analysis_output_limit(homes, auth, monkeypatch, configured_limit, expected_limit):
     project, _, _ = homes
     facts = [f"第 {index} 个模块遵循各自的蓝色接口规范。" for index in range(8)]

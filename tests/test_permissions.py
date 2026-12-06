@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 import pytest
 from rich.console import Console
 
+from smooth_code.config import Settings
 from smooth_code.llm.base import FunctionCall, FunctionDefinition, ToolCall, ToolDefinition
 from smooth_code.security.confirmation import TerminalConfirmation
 from smooth_code.security.models import Approval, ApprovalRequest, Operation, PermissionMode, ToolAccess
@@ -54,14 +55,19 @@ def test_modes_and_unconditional_command_and_path_denial(local_policy, mode, mon
         return {"stdout": "Python 3.12", "exit_code": 0}
 
     monkeypatch.setattr(commands, "_run_process", fake_run)
-    registry = create_tool_registry(root, permission_mode=mode, rule_store=rules)
+    settings = Settings.model_validate({"permissions": {"command_denylist": ["BlockedTool.EXE"]}})
+    registry = create_tool_registry(root, permission_mode=mode, rule_store=rules,
+                                    command_denylist=settings.permissions.command_denylist)
     assert apply(registry, "ReadFile", path=str(root / "note.txt"))["result"]["content"] == "before"
     assert apply(registry, "ReadFile", path="../outside.txt")["error"] == "invalid_path"
     assert apply(registry, "ReadFile", path=str(root.parent / "outside.txt"))["error"] == "path_outside_workspace"
     assert apply(registry, "ReadFile", path="auth.json")["error"] == "excluded_path"
-    assert apply(registry, "RunCommand", executable="python", args=["-c", "print(1)"])["error"] == "command_blocked"
-    assert apply(registry, "RunCommand", executable="powershell", args=["-Command", "Get-Location"])["error"] == "command_blocked"
+    for name in ("Shutdown.EXE", "mkfs.ext4", "blockedtool", "./BlockedTool.exe"):
+        assert apply(registry, "RunCommand", executable=name) == {
+            "ok": False, "error": "command_blocked", "result": "此命令在黑名单中，不允许执行！",
+        }
     assert apply(registry, "RunCommand", executable="python", args=["-V"], cwd="..")["error"] == "invalid_path"
+    assert apply(registry, "RunCommand", executable="python", args=["-c", "print(1)"], cwd="..")["error"] == "invalid_path"
     assert launches == []
     assert apply(registry, "RunCommand", executable="python.exe", args=["-V"])["ok"]
     executable, argv, cwd, _ = launches[0]
@@ -87,6 +93,82 @@ def test_audited_command_runs_in_a_real_process(local_policy):
     assert result["ok"], result
     assert result["result"]["exit_code"] == 0
     assert result["result"]["stdout"].startswith("Python 3.12")
+
+
+def test_ordinary_commands_follow_modes_and_exact_approval(local_policy, monkeypatch):
+    root, rules = local_policy
+    subdir = root / "tests"
+    subdir.mkdir()
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "must-not-reach-the-child")
+    (subdir / "test_probe.py").write_text(
+        "import os\nfrom pathlib import Path\n\ndef test_probe():\n"
+        "    assert Path.cwd().name == 'tests'\n    assert 'DEEPSEEK_API_KEY' not in os.environ\n",
+        encoding="utf-8",
+    )
+    command = {"executable": "python", "args": ["-m", "pytest", "-q"], "cwd": "tests"}
+    seen = []
+
+    async def approve(request):
+        seen.append(request)
+        return Approval.ALWAYS
+
+    registry = create_tool_registry(root, rule_store=rules)
+    assert apply(registry, "RunCommand", **command)["error"] == "permission_confirmation_required"
+    registry = create_tool_registry(root, rule_store=rules, confirm=approve)
+    result = apply(registry, "RunCommand", **command)
+    assert result["ok"] and "1 passed" in result["result"]["stdout"]
+    request, = seen
+    assert request.operation is Operation.COMMAND and request.target == subdir
+    assert Path(request.arguments["executable"]).is_absolute() and request.arguments["args"] == command["args"]
+
+    registry = create_tool_registry(root, rule_store=rules)
+    assert apply(registry, "RunCommand", **command)["ok"]
+    for change in ({"args": ["-c", "print(1)"]}, {"cwd": "."}):
+        assert apply(registry, "RunCommand", **(command | change))["error"] == "permission_confirmation_required"
+    blocked = create_tool_registry(root, rule_store=rules, command_denylist=("python",))
+    assert apply(blocked, "RunCommand", **command)["error"] == "command_blocked"
+    planned = create_tool_registry(root, rule_store=rules, permission_mode=PermissionMode.PLAN)
+    assert apply(planned, "RunCommand", **command)["error"] == "permission_plan_read_only"
+    trusted = create_tool_registry(root, rule_store=rules, permission_mode=PermissionMode.TRUST)
+    result = apply(trusted, "RunCommand", executable="python", args=["-c", "print('trusted')"])
+    assert result["ok"] and result["result"]["stdout"].splitlines() == ["trusted"]
+
+
+@pytest.mark.parametrize("decision", [Approval.ONCE, Approval.DENY])
+def test_command_confirmation_is_not_persisted(local_policy, decision):
+    root, rules = local_policy
+
+    async def confirm(_request):
+        return decision
+
+    command = {"executable": "python", "args": ["-c", "print(1)"]}
+    registry = create_tool_registry(root, rule_store=rules, confirm=confirm)
+    result = apply(registry, "RunCommand", **command)
+    assert result["ok"] is (decision is Approval.ONCE)
+    if decision is Approval.DENY:
+        assert result["error"] == "permission_denied"
+    assert not rules.directory.exists()
+
+
+def test_command_resolution_checks_real_name_and_skips_implicit_workdir(local_policy, monkeypatch):
+    root, rules = local_policy
+    executable = root / "blocked.exe"
+    executable.touch(mode=0o700)
+    alias = root / "alias.exe"
+    alias.touch(mode=0o700)
+    monkeypatch.setenv("PATH", ".")
+    registry = create_tool_registry(root, rule_store=rules, permission_mode=PermissionMode.TRUST,
+                                    command_denylist=("blocked",))
+    assert apply(registry, "RunCommand", executable="alias.exe")["error"] == "command_start_failed"
+
+    original_resolve = Path.resolve
+
+    def resolve(path, *args, **kwargs):
+        return original_resolve(executable if path == alias else path, *args, **kwargs)
+
+    # Simulate a symlink target on Windows accounts without symlink creation privileges.
+    monkeypatch.setattr(Path, "resolve", resolve)
+    assert apply(registry, "RunCommand", executable="./alias.exe")["error"] == "command_blocked"
 
 
 def test_permanent_rule_matches_only_exact_arguments_and_workspace(local_policy):

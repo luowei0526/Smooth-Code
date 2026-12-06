@@ -42,10 +42,12 @@ def tool_call(identifier, name="change", **arguments):
     return {"id": identifier, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
 
 
-def run_turn(manager, identifier, auth, respond, *, prompt=None, retry=None, skip=None, configure=None, settings=None):
+def run_turn(manager, identifier, auth, respond, *, prompt=None, retry=None, skip=None, configure=None, settings=None,
+             command_denylist=()):
     async def execute(journal):
         registry = create_tool_registry(manager.workspace, permission_mode=PermissionMode.TRUST,
-                                        output_directory=journal.output_directory, session_output=True)
+                                        output_directory=journal.output_directory, session_output=True,
+                                        command_denylist=command_denylist)
         if configure:
             configure(registry)
         async with AsyncDeepSeekClient(auth, LLMSettings(max_retries=0), transport=httpx.MockTransport(respond),
@@ -222,6 +224,56 @@ def test_skip_unknown_blocks_equivalent_write_with_new_id(manager, auth, monkeyp
     with manager.open(identifier) as journal:
         assert journal.started("original") is not None
         assert journal.started("new-id") is None
+
+
+@pytest.mark.parametrize("resolution", ["skip", "retry"])
+def test_unknown_command_is_not_replayed_and_retry_rechecks_policy(manager, auth, monkeypatch, resolution):
+    identifier = manager.create()
+    first = {"executable": "python", "args": ["-c", "print('first')"]}
+    other = first | {"args": ["-c", "print('other')"]}
+    launches = []
+
+    async def launch(executable, args, cwd, timeout, *, env, output=None, secrets=()):
+        launches.append(args)
+        return {"exit_code": 0, "stdout": "ran"}
+
+    monkeypatch.setattr("smooth_code.tools.commands._run_process", launch)
+
+    def respond(request):
+        last = json.loads(request.content)["messages"][-1]
+        if last["role"] == "user":
+            return response({"tool_calls": [tool_call("original", "RunCommand", **first)]}, "tool_calls")
+        result = json.loads(last["content"])
+        if last["tool_call_id"] == "original":
+            assert result["error"] == "tool_outcome_unknown"
+            return response({"tool_calls": [tool_call("same", "RunCommand", **first, timeout_seconds=5)]}, "tool_calls")
+        elif last["tool_call_id"] == "same":
+            assert result["error"] == "tool_outcome_unknown"
+            return response({"tool_calls": [tool_call("other", "RunCommand", **other)]}, "tool_calls")
+        else:
+            assert last["tool_call_id"] == "other" and result["ok"]
+        return response({"content": "done"})
+
+    def interrupt(*_args, **_kwargs):
+        raise OSError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(SessionJournal, "result", interrupt)
+        with pytest.raises(SessionError):
+            run_turn(manager, identifier, auth, respond, prompt="run the command")
+    with pytest.raises(SessionError, match="original"):
+        run_turn(manager, identifier, auth, respond)
+    assert launches == [first["args"]]
+    if resolution == "retry":
+        with pytest.raises(SessionError, match="command_blocked"):
+            run_turn(manager, identifier, auth, respond, retry="original", command_denylist=("python",))
+        with manager.open(identifier) as journal:
+            assert [call.id for call in journal.pending()] == ["original"]
+        assert launches == [first["args"]]
+        return
+    result = run_turn(manager, identifier, auth, respond, skip="original")
+    assert result.message.content == "done"
+    assert launches == [first["args"], other["args"]]
 
 
 def test_session_lock_visibility_export_delete_and_tool_isolation(manager):

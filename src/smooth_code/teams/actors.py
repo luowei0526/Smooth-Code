@@ -141,8 +141,11 @@ class Actors:
             on_session(identifier)
         with manager.open(identifier, secret=self._key, secrets=self._other_secrets, writable=True) as journal:
             mode = PermissionMode.PLAN if read_only else PermissionMode.TRUST
-            registry = create_tool_registry(path, permission_mode=mode,
-                                            output_directory=journal.output_directory, session_output=True)
+            registry = create_tool_registry(
+                path, permission_mode=mode, output_directory=journal.output_directory, session_output=True,
+                command_denylist=self._settings.permissions.command_denylist,
+                secrets=(self._key, *self._other_secrets),
+            )
             for tool in tools:
                 registry.register(tool)
             if read_only:

@@ -255,6 +255,8 @@ async def _agent(
             registry = create_tool_registry(
                 workspace, permission_mode=mode, confirm=TerminalConfirmation(stderr, secret=secret),
                 output_directory=output_directory, session_output=journal is not None,
+                command_denylist=settings.permissions.command_denylist,
+                secrets=(secret, *mcp_secrets),
             )
             skills = SkillCatalog()
             for tool in skills.tools():

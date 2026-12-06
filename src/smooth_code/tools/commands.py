@@ -1,20 +1,33 @@
-import asyncio
 import os
-from contextlib import suppress
 from pathlib import Path
-from subprocess import DEVNULL, PIPE
-from typing import Annotated, cast
+from typing import Annotated
+from uuid import uuid4
 
 from pydantic import Field, JsonValue
 
-from smooth_code.security.command_guard import check_command, runtime_executable
+from smooth_code.mcp.secrets import redact, variants
+from smooth_code.security.command_guard import command_search_path, is_version_probe, resolve_command
 from smooth_code.security.models import Operation, ToolAccess
+from smooth_code.sessions import storage
 from smooth_code.tools.base import Tool, ToolInputError
 from smooth_code.tools.schemas import Arguments, RelativePath, make_tool
 from smooth_code.tools.workspace import Workspace
+from smooth_code.utils.processes import capture_process
 
 OUTPUT_BYTES = 64 * 1024
+ARCHIVE_BYTES = 4 * 1024 * 1024
+ARCHIVE_PREVIEW_BYTES = 8 * 1024
 CommandArgument = Annotated[str, Field(max_length=8192)]
+_ENVIRONMENT_KEYS = (
+    "SystemRoot", "WINDIR", "SystemDrive", "ComSpec", "PATHEXT", "TEMP", "TMP", "TMPDIR",
+    "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "LANG", "LC_ALL", "LC_CTYPE",
+)
+
+
+def _head_tail(data: bytes, size: int, marker: bytes) -> bytes:
+    head = (size - len(marker)) // 2
+    tail = size - len(marker) - head
+    return data[:head] + marker + data[-tail:]
 
 
 class CommandArguments(Arguments):
@@ -24,84 +37,59 @@ class CommandArguments(Arguments):
     timeout_seconds: Annotated[float, Field(gt=0, le=600, allow_inf_nan=False)] = 30.0
 
 
-class _CommandOutput(asyncio.SubprocessProtocol):
-    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
-        self.closed: asyncio.Future[None] = loop.create_future()
-        self._transport: asyncio.SubprocessTransport | None = None
-        self._buffers = {1: bytearray(), 2: bytearray()}
-        self._truncated: set[int] = set()
-
-    def connection_made(self, transport: asyncio.BaseTransport) -> None:
-        self._transport = cast(asyncio.SubprocessTransport, transport)
-
-    def pipe_data_received(self, fd: int, data: bytes) -> None:
-        buffer = self._buffers[fd]
-        remaining = OUTPUT_BYTES - len(buffer)
-        buffer.extend(data[:remaining])
-        if len(data) > remaining:
-            self._truncated.add(fd)
-
-    def connection_lost(self, exc: Exception | None) -> None:
-        if not self.closed.done():
-            if exc is None:
-                self.closed.set_result(None)
-            else:
-                self.closed.set_exception(exc)
-
-    def result(self) -> dict[str, JsonValue]:
-        return {
-            "exit_code": self._transport.get_returncode() if self._transport is not None else None,
-            "stdout": self._buffers[1].decode("utf-8", errors="replace"),
-            "stderr": self._buffers[2].decode("utf-8", errors="replace"),
-            "stdout_truncated": 1 in self._truncated,
-            "stderr_truncated": 2 in self._truncated,
-        }
-
-
-def command_tool(workspace: Workspace) -> Tool:
+def command_tool(workspace: Workspace, *, denylist: frozenset[str] = frozenset(),
+                 output: Workspace | None = None, secrets: tuple[str, ...] = ()) -> Tool:
     async def run(args: CommandArguments) -> JsonValue:
-        check_command(args.executable, args.args)
-        workspace.directory(args.cwd)
-        executable = runtime_executable()
-        env = {"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" and "SystemRoot" in os.environ else {}
-        return await _run_process(str(executable), ["-I", "-S", "--version"], executable.parent,
-                                  args.timeout_seconds, env=env)
+        cwd = workspace.directory(args.cwd)
+        executable = resolve_command(args.executable, args.args, cwd, denylist, workspace=workspace.root)
+        if is_version_probe(args.executable, args.args):
+            env = {"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" and "SystemRoot" in os.environ else {}
+            return await _run_process(str(executable), ["-I", "-S", "--version"], executable.parent,
+                                      args.timeout_seconds, env=env)
+        env = {key: os.environ[key] for key in _ENVIRONMENT_KEYS if key in os.environ}
+        env["PATH"] = os.pathsep.join(map(str, command_search_path()))
+        options = {"output": output, "secrets": secrets} if output is not None or secrets else {}
+        return await _run_process(str(executable), args.args, cwd, args.timeout_seconds, env=env, **options)
 
     return make_tool(
-        "RunCommand", "Run an approved version probe. Use executable 'python' and args ['--version'] or ['-V'].",
+        "RunCommand", "Run one local program with explicit arguments in the workspace, subject to permissions. "
+        "Pass the program and each argument separately. No shell parsing, pipelines or redirection.",
         CommandArguments, run, access=ToolAccess(Operation.COMMAND, "cwd"),
     )
 
 
 async def _run_process(
     executable: str, args: list[str], cwd: Path, timeout: float, *, env: dict[str, str] | None = None,
+    output: Workspace | None = None, secrets: tuple[str, ...] = (),
 ) -> JsonValue:
-    loop = asyncio.get_running_loop()
-    output = _CommandOutput(loop)
-    launch = asyncio.create_task(loop.subprocess_exec(
-        lambda: output, executable, *args, cwd=cwd, env=env, stdin=DEVNULL, stdout=PIPE, stderr=PIPE,
-    ))
     try:
-        async with asyncio.timeout(timeout):
-            transport, _ = await asyncio.shield(launch)
-            try:
-                await asyncio.shield(output.closed)
-            finally:
-                # Closing the transport kills a running child and releases its pipes.
-                transport.close()
-    except (TimeoutError, asyncio.CancelledError) as error:
-        with suppress(OSError):
-            # A cancellation during process creation must also collect the launched child.
-            transport, _ = await launch
-            transport.close()
-            await asyncio.shield(output.closed)
-        if isinstance(error, asyncio.CancelledError):
-            raise
-        raise ToolInputError("command_timeout", result=output.result()) from None
+        process = await capture_process([executable, *args], cwd, env, timeout=timeout, limit=ARCHIVE_BYTES)
     except OSError:
         raise ToolInputError("command_start_failed") from None
 
-    result = output.result()
-    if result["exit_code"] != 0:
+    protected = variants(secrets)
+    result: dict[str, JsonValue] = {"exit_code": process.code}
+    for name, stream in (("stdout", process.stdout), ("stderr", process.stderr)):
+        raw, truncated = stream.render()
+        text = redact(raw.decode("utf-8", errors="replace").replace("\0", "\\0"), protected)
+        preview = text.encode("utf-8")
+        large = stream.size > OUTPUT_BYTES or len(preview) > OUTPUT_BYTES
+        preview_limit = OUTPUT_BYTES
+        if large and output is not None:
+            preview_limit = ARCHIVE_PREVIEW_BYTES
+            path = output.path(f"command_{uuid4().hex}_{name}.txt")
+            capped = len(preview) > ARCHIVE_BYTES
+            archived = (_head_tail(preview, ARCHIVE_BYTES, b"\n[... archive limit reached ...]\n") if capped else preview)
+            storage.atomic_bytes(path, archived.decode("utf-8", errors="ignore").encode("utf-8"),
+                                 replace=False)
+            result[f"{name}_path"] = output.relative(path)
+            result[f"{name}_archive_truncated"] = truncated or capped
+        if len(preview) > preview_limit:
+            preview = _head_tail(preview, preview_limit, b"\n[... preview omitted ...]\n")
+        result[name] = preview.decode("utf-8", errors="replace")
+        result[f"{name}_truncated"] = large
+    if process.timed_out:
+        raise ToolInputError("command_timeout", result=result)
+    if process.code != 0:
         raise ToolInputError("command_failed", result=result)
     return result

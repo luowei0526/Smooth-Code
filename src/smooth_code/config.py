@@ -112,6 +112,16 @@ class PermissionSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     mode: PermissionMode = PermissionMode.DEFAULT
+    command_denylist: tuple[str, ...] = ()
+
+    @field_validator("command_denylist")
+    @classmethod
+    def validate_command_denylist(cls, names: tuple[str, ...]) -> tuple[str, ...]:
+        if any(not name or name != name.strip() or name in (".", "..") or any(
+            char in name for char in ("/", "\\", ":", "\0", "\n", "\r", "*", "?")
+        ) for name in names):
+            raise ValueError("命令黑名单条目必须是可执行文件名。")
+        return names
 
 
 class MCPSettings(BaseModel):

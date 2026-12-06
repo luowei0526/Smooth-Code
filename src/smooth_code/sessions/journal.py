@@ -13,6 +13,7 @@ from smooth_code.llm.base import AssistantMessage, CompletionResponse, Message, 
 from smooth_code.llm.tokens import TokenEstimate
 from smooth_code.mcp.secrets import redact, variants
 from smooth_code.mcp.versions import ToolVersion
+from smooth_code.security.command_guard import is_version_probe
 from smooth_code.security.models import Operation, PermissionMode, ToolAccess
 from smooth_code.sessions import storage
 from smooth_code.tools.base import ToolInputError
@@ -261,7 +262,11 @@ class SessionJournal:
         if access.path_argument is not None:
             normalized[access.path_argument] = os.path.normcase(normalized[access.path_argument])
         if access.operation is Operation.COMMAND and call.function.name == "RunCommand":
-            normalized.update(executable="python", args=["--version"])
+            if is_version_probe(normalized["executable"], normalized["args"]):
+                normalized.update(executable="python", args=["--version"])
+            else:
+                normalized["executable"] = os.path.normcase(normalized["executable"])
+                normalized.pop("timeout_seconds", None)
         scope = [access.source, call.function.name, normalized]
         fingerprint = hashlib.sha256(json.dumps(scope, sort_keys=True, ensure_ascii=True).encode("ascii")).hexdigest()
         if any(row.turn == self.turn and row.skipped == fingerprint for row in self.records):
