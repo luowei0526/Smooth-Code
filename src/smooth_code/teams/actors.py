@@ -6,7 +6,7 @@ from typing import TypeVar
 
 from pydantic import BaseModel, ValidationError
 
-from smooth_code.config import AuthSettings, Settings
+from smooth_code.config import AUTH_TEMP_PREFIX, AuthSettings, Settings
 from smooth_code.core.loop import AgentLoop
 from smooth_code.core.state import TurnState
 from smooth_code.llm.base import CompletionRequest, SystemMessage, UserMessage
@@ -39,7 +39,7 @@ class SuggestedPlan(StrictModel):
 
 def forbidden_path(path: str) -> bool:
     parts = tuple(part.casefold() for part in path.split("/"))
-    return (any(part in _PROTECTED for part in parts)
+    return (any(part in _PROTECTED or part.startswith(AUTH_TEMP_PREFIX) for part in parts)
             or any(pair in (("data", "sessions"), ("data", "project_memory"))
                    for pair in zip(parts, parts[1:])))
 

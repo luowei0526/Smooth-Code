@@ -35,9 +35,9 @@ def append(path: Path, value: object) -> None:
         os.fsync(handle.fileno())
 
 
-def atomic_bytes(path: Path, data: bytes, *, replace: bool = True) -> None:
+def atomic_bytes(path: Path, data: bytes, *, replace: bool = True, prefix: str = ".session-") -> None:
     checked(path, missing=True)
-    fd, temporary = tempfile.mkstemp(prefix=".session-", dir=path.parent)
+    fd, temporary = tempfile.mkstemp(prefix=prefix, dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)

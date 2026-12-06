@@ -4,6 +4,7 @@ import stat
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path, PureWindowsPath
 
+from smooth_code.config import AUTH_TEMP_PREFIX
 from smooth_code.security.rules import user_config_directory
 from smooth_code.tools.base import ToolInputError
 from smooth_code.utils.exceptions import AgentError
@@ -72,7 +73,8 @@ class Workspace:
         return path.relative_to(self.root).as_posix()
 
     def _check_exclusions(self, path: Path) -> None:
-        if any(part.casefold() in _INTERNAL_NAMES for part in path.relative_to(self.root).parts):
+        parts = (part.casefold() for part in path.relative_to(self.root).parts)
+        if any(part in _INTERNAL_NAMES or part.startswith(AUTH_TEMP_PREFIX) for part in parts):
             raise ToolInputError("excluded_path")
         if any(path.is_relative_to(protected) for protected in self._protected):
             raise ToolInputError("excluded_path")

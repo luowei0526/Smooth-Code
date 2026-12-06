@@ -11,13 +11,14 @@ import click
 import typer
 from prompt_toolkit import PromptSession
 from prompt_toolkit.document import Document
+from prompt_toolkit.history import DummyHistory
 from prompt_toolkit.patch_stdout import patch_stdout
 from rich.console import Console
 from rich.live import Live
 from rich.markdown import Markdown
 from rich.text import Text
 
-from smooth_code.config import load_auth, load_settings
+from smooth_code.config import GITHUB_TOKEN_ENV, load_auth, load_settings, save_github_token
 from smooth_code.core.context import RECENT_TURNS, ContextManager
 from smooth_code.core.loop import AgentLoop
 from smooth_code.core.state import TurnState, TurnStatus
@@ -25,7 +26,7 @@ from smooth_code.llm.base import CompletionRequest, ContentDelta, Message, Syste
 from smooth_code.llm.deepseek import AsyncDeepSeekClient, DeepSeekClient
 from smooth_code.llm.tokens import TokenCounter
 from smooth_code.mcp.manager import MCPManager
-from smooth_code.mcp.secrets import configured_secrets
+from smooth_code.mcp.secrets import configured_secrets, credential
 from smooth_code.memory.manager import MemoryManager
 from smooth_code.memory.store import Scope
 from smooth_code.security.confirmation import TerminalConfirmation, terminal_text
@@ -205,7 +206,7 @@ async def _agent(
         auth = load_auth(project_root)
         counter = TokenCounter(project_root / "deepseek_v4_tokenizer" / "tokenizer.json")
         secret = auth.api_key.get_secret_value()
-        mcp_secrets = configured_secrets()
+        mcp_secrets = configured_secrets(auth)
         workspace = workspace or project_root
         system_message = SystemMessage(content=system) if system is not None else None
         if no_session:
@@ -260,6 +261,7 @@ async def _agent(
                         mcp = await stack.enter_async_context(MCPManager(
                             workspace, registry, settings.mcp, loaded=journal.load_mcp_tools() if journal else None,
                             persist=journal.save_mcp_tools if journal else None, secrets=(secret, *mcp_secrets),
+                            github_token=auth.github_token.get_secret_value(),
                             report=lambda server, error: stderr.print(Text(terminal_text(f"MCP {server}：{error}"))),
                         ))
                     client = await stack.enter_async_context(AsyncDeepSeekClient(
@@ -407,7 +409,7 @@ def compact_session(identifier: str, workspace: WorkspaceOption = None) -> None:
             return
         auth = load_auth(project)
         secret = auth.api_key.get_secret_value()
-        protected = configured_secrets()
+        protected = configured_secrets(auth)
         counter = TokenCounter(project / "deepseek_v4_tokenizer" / "tokenizer.json")
         with manager.open(identifier, secret=secret, secrets=protected, writable=True) as journal:
             if journal.incomplete:
@@ -452,6 +454,7 @@ _SHELL_HELP = (
     "/permission [default|plan|trust] 查看或切换权限  /memory [user|project] 查看长期记忆\n"
     "/team status [ID] 查看团队  /team approve|deny ID 处理确认\n"
     "/team resume ID 恢复团队  /team retry ID TASK_ID 重试团队任务\n"
+    "/mcp_github_token 保存 GitHub MCP 令牌\n"
     "/compact [ID] 手动压缩  /status [ID] 查看状态  /help 显示帮助  /exit 退出"
 )
 
@@ -587,6 +590,24 @@ async def _shell(workspace: Path | None, stream: bool, no_mcp: bool) -> None:
                     return
                 if command == "/help" and not args:
                     console.print(Text(_SHELL_HELP))
+                elif command == "/mcp_github_token" and not args:
+                    if not terminal:
+                        raise SessionError("请在交互式终端中输入 GitHub 令牌。")
+                    try:
+                        with patch_stdout():
+                            token = await PromptSession(history=DummyHistory()).prompt_async(
+                                "GitHub 令牌（输入已隐藏，回车保存）> ", is_password=True,
+                            )
+                    except EOFError:
+                        typer.echo("已取消保存。")
+                        continue
+                    if not token.strip():
+                        typer.echo("已取消保存。")
+                        continue
+                    save_github_token(project, token.strip())
+                    typer.echo("GitHub 令牌已保存到 auth.json。")
+                    if credential(GITHUB_TOKEN_ENV):
+                        typer.echo(f"当前仍优先使用环境变量 {GITHUB_TOKEN_ENV}。")
                 elif command == "/new" and not args:
                     active = manager.create()
                     console.print(Text(active))

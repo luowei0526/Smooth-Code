@@ -55,8 +55,9 @@ class InteractiveTeams:
         return self._git
 
     def _actors(self) -> Actors:
-        return Actors(load_auth(self.project), load_settings(self.project),
-                      TokenCounter(self.project / "deepseek_v4_tokenizer" / "tokenizer.json"), configured_secrets())
+        auth = load_auth(self.project)
+        return Actors(auth, load_settings(self.project),
+                      TokenCounter(self.project / "deepseek_v4_tokenizer" / "tokenizer.json"), configured_secrets(auth))
 
     def _store(self, team_id: str) -> TeamStore:
         assert self._git is not None

@@ -63,8 +63,9 @@ def run_team(
         project = Path.cwd()
         settings = load_settings(project)
         configure_logging(settings.logging.level)
-        actors = Actors(load_auth(project), settings,
-                        TokenCounter(project / "deepseek_v4_tokenizer" / "tokenizer.json"), configured_secrets())
+        auth = load_auth(project)
+        actors = Actors(auth, settings, TokenCounter(project / "deepseek_v4_tokenizer" / "tokenizer.json"),
+                        configured_secrets(auth))
         actors.inspect(json.dumps(command.argv, ensure_ascii=False))
         names = await git.names("ls-tree", "-z", "--name-only", checkout.commit, cwd=git.root)
         plan = await actors.plan(task, [name for name in names if not forbidden_path(name)][:150])

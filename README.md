@@ -35,6 +35,7 @@ Agent 在交互终端中用 Rich 渲染 Markdown 回答，包括标题、列表�
 | `/memory [user\|project]` | 查看长期记忆，默认显示项目级记忆 |
 | `/compact [ID]`、`/status [ID]` | 手动压缩已完成的会话，或查看最近状态和指标 |
 | `/help`、`/exit` | 显示帮助或退出 |
+| `/mcp_github_token` | 隐藏输入并保存 GitHub MCP 令牌 |
 
 任务执行期间按 Ctrl+C 会返回交互提示符。工具进度和权限确认显示在 stderr，模型正文继续流式输出到 stdout。
 
@@ -166,7 +167,9 @@ uv run smooth-code memory clear --scope user
 | Fetch | `uvx` 启动固定版本。`fetch` 接受公开的 HTTPS URL |
 | Git | `uvx` 启动固定版本。工作区需要是含本地 `.git` 目录的 Git 仓库根目录。可加载 `git_status` |
 
-从本机环境变量提供 MCP 凭据，例如 PowerShell 中已配置的 `CONTEXT7_API_KEY` 和 `GITHUB_PERSONAL_ACCESS_TOKEN`。初次使用本地预设时，uvx 可能下载对应软件包，Serena 使用 Python 3.13；Smooth Code 本身仍用 Python 3.12。
+在交互终端输入 `/mcp_github_token`，按提示粘贴 GitHub 令牌并回车。命令会将令牌保存到启动目录中已有的 `auth.json` 的 `GITHUB_PERSONAL_ACCESS_TOKEN` 字段，下次连接 GitHub MCP 时生效。令牌以明文写入该文件，输入时隐藏。若同名环境变量也已设置，优先使用环境变量。
+
+Context7 从本机环境变量 `CONTEXT7_API_KEY` 获取凭据。初次使用本地预设时，uvx 可能下载对应软件包，Serena 使用 Python 3.13；Smooth Code 本身仍用 Python 3.12。
 
 新会话的首个请求只收到 MCP 工具目录和 `LoadMCP`。已审核工具经 `LoadMCP` 注册后，下一次模型请求才收到它的完整参数 Schema。已有会话重新打开时会按在线定义版本恢复已加载项。MCP 工具调用与内置工具走相同的权限和会话记录流程。
 

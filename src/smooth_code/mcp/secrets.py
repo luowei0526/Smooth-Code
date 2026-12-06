@@ -1,13 +1,18 @@
 import json
 import os
 
+from smooth_code.config import GITHUB_TOKEN_ENV, AuthSettings
+
 
 def credential(name: str) -> str:
     return os.environ.get(name, "").strip()
 
 
-def configured_secrets() -> tuple[str, ...]:
-    return tuple(value for name in ("CONTEXT7_API_KEY", "GITHUB_PERSONAL_ACCESS_TOKEN") if (value := credential(name)))
+def configured_secrets(auth: AuthSettings | None = None) -> tuple[str, ...]:
+    values = [credential("CONTEXT7_API_KEY"), credential(GITHUB_TOKEN_ENV)]
+    if auth is not None:
+        values.append(auth.github_token.get_secret_value())
+    return tuple(value for value in dict.fromkeys(values) if value)
 
 
 def variants(secrets: tuple[str, ...]) -> tuple[str, ...]:

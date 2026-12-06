@@ -4,6 +4,7 @@ import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from smooth_code.config import GITHUB_TOKEN_ENV
 from smooth_code.mcp.secrets import credential
 
 SERVER_NAMES = {"context7": "Context7", "github": "GitHub", "serena": "Serena", "fetch": "Fetch", "git": "Git"}
@@ -25,12 +26,12 @@ class ServerSpec:
     env: dict[str, str] = field(default_factory=dict, repr=False)
 
 
-def preset(server: str, workspace: Path, scratch: Path) -> ServerSpec:
+def preset(server: str, workspace: Path, scratch: Path, *, github_token: str = "") -> ServerSpec:
     if server == "context7":
         key = credential("CONTEXT7_API_KEY")
         return ServerSpec(url="https://mcp.context7.com/mcp", headers={"Authorization": f"Bearer {key}"} if key else {})
     if server == "github":
-        token = credential("GITHUB_PERSONAL_ACCESS_TOKEN")
+        token = credential(GITHUB_TOKEN_ENV) or github_token
         if not token:
             raise PresetUnavailable("缺少 GITHUB_PERSONAL_ACCESS_TOKEN")
         return ServerSpec(url="https://api.githubcopilot.com/mcp/",

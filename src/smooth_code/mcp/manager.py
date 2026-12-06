@@ -4,6 +4,7 @@ import json
 import logging
 import re
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -36,7 +37,7 @@ class MCPManager:
         self, workspace: Path, registry: ToolRegistry, settings: MCPSettings, *,
         loaded: dict[str, ToolVersion] | None = None, persist: Callable[[dict[str, ToolVersion]], None] | None = None,
         report: Callable[[str, str], None] | None = None, secrets: tuple[str, ...] = (), connect=open_client,
-        make_spec=preset,
+        make_spec=None, github_token: str = "",
     ) -> None:
         self._workspace = Workspace(workspace)
         self._registry = registry
@@ -46,7 +47,7 @@ class MCPManager:
         self._report = report
         self._secrets = variants(secrets)
         self._connect = connect
-        self._make_spec = make_spec
+        self._make_spec = make_spec if make_spec is not None else partial(preset, github_token=github_token)
         self._temp: TemporaryDirectory | None = None
         self._connections: dict[str, Connection] = {}
         self._inventories: dict[str, Inventory] = {}

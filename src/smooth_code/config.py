@@ -12,14 +12,18 @@ from pydantic import (
     SecretStr,
     StringConstraints,
     ValidationError,
+    field_validator,
     model_validator,
 )
 
 from smooth_code.security.models import PermissionMode
-from smooth_code.utils.exceptions import ConfigError
+from smooth_code.sessions.storage import atomic_bytes, checked
+from smooth_code.utils.exceptions import ConfigError, SessionError
 
 NonEmptyString = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 PositiveSeconds = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+GITHUB_TOKEN_ENV = "GITHUB_PERSONAL_ACCESS_TOKEN"
+AUTH_TEMP_PREFIX = ".auth.json-"
 
 
 class AuthSettings(BaseModel):
@@ -29,6 +33,15 @@ class AuthSettings(BaseModel):
     base_url: HttpUrl
     api_key: SecretStr
     model: NonEmptyString
+    github_token: SecretStr = Field(default=SecretStr(""), alias=GITHUB_TOKEN_ENV, exclude=True)
+
+    @field_validator("github_token")
+    @classmethod
+    def validate_github_token(cls, token: SecretStr) -> SecretStr:
+        value = token.get_secret_value().strip()
+        if not value or any(not 33 <= ord(char) <= 126 for char in value):
+            raise ValueError("GitHub 令牌格式无效。")
+        return SecretStr(value)
 
     @model_validator(mode="after")
     def validate_credentials(self) -> Self:
@@ -129,6 +142,21 @@ def load_auth(project_root: Path) -> AuthSettings:
         raise ConfigError("缺少 auth.json。请在项目根目录复制 auth.example.json 并填写 API Key。") from None
     except (OSError, ValueError):
         raise ConfigError("无法加载 auth.json。请检查 provider、HTTPS 地址、API Key 和模型配置。") from None
+
+
+def save_github_token(project_root: Path, token: str) -> None:
+    path = project_root / "auth.json"
+    try:
+        with checked(path).open(encoding="utf-8-sig") as file:
+            values = json.load(file)
+        if not isinstance(values, dict):
+            raise ValueError
+        values[GITHUB_TOKEN_ENV] = token
+        AuthSettings.model_validate(values)
+        data = (json.dumps(values, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        atomic_bytes(path, data, prefix=AUTH_TEMP_PREFIX)
+    except (OSError, ValueError, SessionError):
+        raise ConfigError("无法将 GitHub 令牌保存到 auth.json。请检查文件内容和写入权限。") from None
 
 
 def load_settings(project_root: Path) -> Settings:

@@ -2,7 +2,7 @@ import asyncio
 import json
 import re
 import sys
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -11,6 +11,7 @@ import httpx
 import httpx2
 import pytest
 from mcp.types import CallToolResult, TextContent, Tool as RemoteTool
+from prompt_toolkit.history import DummyHistory
 from typer.testing import CliRunner
 
 from smooth_code import cli
@@ -158,6 +159,62 @@ def test_cli_progressive_loading_blocks_same_batch_and_records_actual_requests(w
 def _catalog(data):
     assert data["messages"][0]["role"] == "system"
     return data["messages"][0]["content"]
+
+
+def test_shell_saves_github_token_and_uses_it_on_next_turn(
+    workspace, auth, monkeypatch, agent_project, capsys,
+):
+    name = "GITHUB_PERSONAL_ACCESS_TOKEN"
+    secret = "fixture-github-pat-from-auth"
+    original = auth.model_dump(mode="json") | {"api_key": auth.api_key.get_secret_value()}
+    auth_path = agent_project / "auth.json"
+    auth_path.write_text(json.dumps(original), encoding="utf-8-sig")
+    monkeypatch.delenv(name, raising=False)
+    terminal = SimpleNamespace(isatty=lambda: True)
+    monkeypatch.setattr(cli, "sys", SimpleNamespace(stdin=terminal, stdout=terminal))
+    monkeypatch.setattr(cli, "patch_stdout", nullcontext)
+    lines = iter(("/help", "/mcp_github_token", "识别用户", "/mcp_github_token", "/exit"))
+    inputs = iter((f" {secret} ", ""))
+
+    class Reader:
+        def __init__(self, *, history=None):
+            self.history = history
+
+        async def prompt_async(self, _prompt, *, is_password=False, default=None):
+            if self.history is None:
+                assert not is_password
+                return next(lines)
+            assert is_password and isinstance(self.history, DummyHistory)
+            return next(inputs)
+
+    github = FakeServer(remote("get_me"))
+    headers = []
+
+    @asynccontextmanager
+    async def connect(spec, _notify):
+        if spec.url == "https://api.githubcopilot.com/mcp/":
+            headers.append(spec.headers)
+        yield github if spec.url == "https://api.githubcopilot.com/mcp/" else FakeServer()
+
+    monkeypatch.setattr(cli, "PromptSession", Reader)
+    monkeypatch.setattr(cli, "MCPManager", lambda *args, **kwargs: MCPManager(*args, **kwargs, connect=connect))
+    monkeypatch.setattr(cli, "AsyncDeepSeekClient", lambda auth, settings, **kwargs: AsyncDeepSeekClient(
+        auth, settings, transport=httpx.MockTransport(lambda _request: completion(content="已完成")), **kwargs,
+    ))
+    asyncio.run(cli._shell(workspace, False, False))
+
+    assert json.loads(auth_path.read_bytes()) == original | {name: secret}
+    assert headers == [{"Authorization": f"Bearer {secret}", "X-MCP-Readonly": "true"}]
+    output = capsys.readouterr()
+    assert "/mcp_github_token" in output.out and "已保存" in output.out and "已取消保存" in output.out
+    assert secret not in output.out + output.err
+    for file in (agent_project / "data" / "sessions").rglob("*"):
+        if file.is_file():
+            assert secret.encode() not in file.read_bytes()
+    monkeypatch.setenv(name, "fixture-override-token")
+    assert preset("github", workspace, workspace, github_token=secret).headers["Authorization"] == (
+        "Bearer fixture-override-token"
+    )
 
 
 def test_reopen_uses_versioned_cache_and_refresh_removes_stale_tools(workspace):

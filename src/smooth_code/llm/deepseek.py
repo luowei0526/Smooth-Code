@@ -128,7 +128,7 @@ class DeepSeekClient(_DeepSeekRequest):
         sleep: Callable[[float], None] = time.sleep,
         counter: TokenCounter | None = None,
     ) -> None:
-        super().__init__(auth, settings, counter=counter, purpose="chat")
+        super().__init__(auth, settings, (auth.github_token.get_secret_value(),), counter=counter, purpose="chat")
         self._sleep = sleep
         self._http = httpx.Client(timeout=self._timeout(), follow_redirects=False, transport=transport)
 
