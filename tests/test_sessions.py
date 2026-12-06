@@ -85,7 +85,7 @@ def test_resume_without_step_limit_continues_past_old_default(manager, auth, mon
     assert completed["model_steps"] == 9
 
 
-def test_default_cli_persists_retries_and_continues_session(manager, auth, monkeypatch):
+def test_default_cli_persists_retries_and_continues_session(manager, auth, monkeypatch, empty_skill_catalog):
     seen = []
 
     def respond(request):

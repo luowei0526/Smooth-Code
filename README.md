@@ -52,6 +52,12 @@ uv run smooth-code agent --no-stream "计算 17 × 23。"
 
 `config.toml` 的 `[agent]` 可用 `max_steps` 限制单轮逻辑模型请求次数，用 `turn_timeout_seconds` 设置整轮期限。省略某项即取消该项上限。整轮期限覆盖模型请求、API 重试等待及工具处理。按 Ctrl+C 可中断任务，退出码为 130。
 
+## Agent 技能
+
+在 `src/smooth_code/skills/<技能目录>/SKILL.md` 添加 UTF-8 技能文件，使用 YAML 头部声明 `name` 和 `description`。名称使用小写字母、数字和连字符。工具按 `name` 查找技能，目录可以带版本号。现有技能可通过「用 dev-god 技能分析这个问题」或「用 skill-creator 技能帮我设计一个技能」请求使用。
+
+交互终端、`agent` 和 `session resume` 每轮从 Smooth Code 的安装目录扫描技能。系统消息先保留 `AGENTS.md`，随后提供技能名称和简介。Agent 可用 `LoadSkill` 读取完整说明，用 `ReadSkillResource` 读取同一技能目录下的 UTF-8 文本，例如 `references/workflows.md`。这些工具只读取文本，技能中的操作仍使用现有工具及其权限。
+
 ## 会话管理
 
 `agent` 默认创建会话，ID 写入 stderr。使用 `--session <ID>` 在同一工作区继续对话，或用 `--no-session` 临时运行。`--system` 只在会话首轮设置。使用其他工作区时，为 `agent` 和 `session` 的各子命令传入同一个 `--workspace`。

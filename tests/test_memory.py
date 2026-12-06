@@ -90,7 +90,7 @@ def _names(payload):
     return {tool["function"]["name"] for tool in payload.get("tools", [])}
 
 
-def test_memory_extracts_recalls_deduplicates_and_isolates_projects(homes, auth, monkeypatch):
+def test_memory_extracts_recalls_deduplicates_and_isolates_projects(homes, auth, monkeypatch, empty_skill_catalog):
     one, two, user_dir = homes
     first = "今后默认使用 uv。本项目遵循蓝色接口规范。"
     second = "另一个项目使用绿色接口规范。"

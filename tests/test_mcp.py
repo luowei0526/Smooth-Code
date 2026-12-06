@@ -107,7 +107,9 @@ def completion(content=None, tools=()):
     ]})
 
 
-def test_cli_progressive_loading_blocks_same_batch_and_records_actual_requests(workspace, auth, monkeypatch, agent_project):
+def test_cli_progressive_loading_blocks_same_batch_and_records_actual_requests(
+    workspace, auth, monkeypatch, agent_project, empty_skill_catalog,
+):
     secret = "fixture-github-pat-for-mcp"
     monkeypatch.setenv("GITHUB_PERSONAL_ACCESS_TOKEN", secret)
     (agent_project / "AGENTS.md").write_text("项目角色与规则", encoding="utf-8-sig")

@@ -32,6 +32,7 @@ from smooth_code.memory.store import Scope
 from smooth_code.security.confirmation import TerminalConfirmation, terminal_text
 from smooth_code.security.models import PermissionMode
 from smooth_code.sessions.manager import SessionManager
+from smooth_code.skills import SkillCatalog
 from smooth_code.teams.cli import team_commands
 from smooth_code.teams.interactive import InteractiveTeams
 from smooth_code.tools.builtin import create_tool_registry
@@ -240,6 +241,9 @@ async def _agent(
                 workspace, permission_mode=mode, confirm=TerminalConfirmation(stderr, secret=secret),
                 output_directory=output_directory, session_output=journal is not None,
             )
+            skills = SkillCatalog()
+            for tool in skills.tools():
+                registry.register(tool)
             if automated:
                 for name in ("RunCommand", "WriteFile", "EditFile"):
                     registry.unregister(name)
@@ -292,6 +296,7 @@ async def _agent(
                     loop = AgentLoop(
                         client, settings.agent, registry, mcp=mcp, output_manager=outputs,
                         context_settings=settings.context, memory=memory, system_prefix=agent_instructions,
+                        skill_catalog=skills.prompt(),
                         summarize_context=auxiliary_completion(
                             "context_summary", journal.context_summary_attempt if journal else None,
                         ),

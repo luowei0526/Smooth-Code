@@ -279,7 +279,7 @@ def test_timeout_during_tool_batch_leaves_no_partial_tool_history(auth):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_cli_agent_displays_text_without_tool_payload(monkeypatch, auth, stream, agent_project):
+def test_cli_agent_displays_text_without_tool_payload(monkeypatch, auth, stream, agent_project, empty_skill_catalog):
     replies = iter([
         ({"content": "正在计算\x1b[2J", "reasoning_content": "keep private", "tool_calls": [calculator_call("private_id")]},
          "tool_calls"),
@@ -312,7 +312,7 @@ def test_cli_agent_ctrl_c(monkeypatch):
     assert "已中断" in result.stderr
 
 
-def test_cli_workspace_tools_are_selectable_and_return_results(monkeypatch, auth):
+def test_cli_workspace_tools_are_selectable_and_return_results(monkeypatch, auth, empty_skill_catalog):
     expected = {
         "calculator", "ReadFile", "WriteFile", "EditFile", "ListDirectory",
         "SearchFiles", "SearchText", "RunCommand", "ReadToolOutput",

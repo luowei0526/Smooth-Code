@@ -4,6 +4,7 @@ from tempfile import TemporaryDirectory
 import pytest
 
 from smooth_code.config import AuthSettings
+from smooth_code import skills
 
 FAKE_KEY = "fixture-only-smooth-code-token"
 
@@ -21,6 +22,13 @@ def agent_project(monkeypatch):
         project = Path(directory)
         patch.chdir(project)
         yield project
+
+
+@pytest.fixture
+def empty_skill_catalog(monkeypatch):
+    with TemporaryDirectory(prefix="smooth-code-empty-skills-") as directory:
+        monkeypatch.setattr(skills, "_ROOT", Path(directory))
+        yield
 
 
 def pytest_addoption(parser):

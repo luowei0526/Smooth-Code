@@ -259,7 +259,7 @@ def test_team_event_wakes_main_agent_and_restores_prompt_draft(workspace, monkey
 
 @pytest.mark.parametrize("terminal", [False, True])
 def test_shell_streams_answer_and_shows_only_safe_tool_progress(
-    workspace, auth, monkeypatch, agent_project, terminal,
+    workspace, auth, monkeypatch, agent_project, terminal, empty_skill_catalog,
 ):
     if terminal:
         console = cli.Console
