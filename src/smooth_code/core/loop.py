@@ -65,6 +65,7 @@ class AgentLoop:
         permission_mode: PermissionMode = PermissionMode.DEFAULT,
         retry_tool: str | None = None,
         skip_tool: str | None = None,
+        team_event: str | None = None,
     ) -> CompletionResponse:
         if state.status is not TurnStatus.READY:
             raise AgentError("请为每一轮任务提供新的 TurnState。")
@@ -74,7 +75,7 @@ class AgentLoop:
             state.messages.append(UserMessage(content=prompt))
         else:
             if prompt is not None:
-                journal.begin(UserMessage(content=prompt), permission_mode, system)
+                journal.begin(UserMessage(content=prompt), permission_mode, system, team_event=team_event)
             elif not journal.incomplete:
                 raise SessionError("该会话没有未完成的任务。")
             else:

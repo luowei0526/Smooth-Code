@@ -39,6 +39,11 @@ class PermissionManager:
             raise ToolInputError("permission_undeclared")
 
         operation = access.operation
+        if operation is Operation.TEAM:
+            if (access.source != "local" or access.path_argument is not None or access.output_scope
+                    or tool not in ("ProposeTeam", "SendTeamMessage")):
+                raise ToolInputError("permission_undeclared")
+            return arguments.copy()
         if operation is Operation.REMOTE_READ and (
             not access.source.startswith("mcp:") or access.path_argument is not None or access.output_scope
         ):

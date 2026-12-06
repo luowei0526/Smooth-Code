@@ -12,15 +12,17 @@ from pydantic import ValidationError
 from typer.testing import CliRunner
 
 from smooth_code import cli
-from smooth_code.config import Settings
+from smooth_code.config import MemorySettings, Settings
 from smooth_code.llm.deepseek import AsyncDeepSeekClient
 from smooth_code.teams import actors as actor_module
 from smooth_code.teams import cli as team_cli
 from smooth_code.teams.git import Git
+from smooth_code.teams import interactive
 from smooth_code.teams.models import Plan, Review, worktree_path
 from smooth_code.teams.process import run_process
 from smooth_code.teams.runner import TeamRun, TestCommand
 from smooth_code.teams.store import TeamStore
+from smooth_code.security.models import PermissionMode
 from smooth_code.utils.exceptions import TeamError
 
 
@@ -87,6 +89,153 @@ def _run(repo, script="pass"):
 def test_invalid_team_graph(deps):
     with pytest.raises(ValidationError):
         Plan.model_validate(_plan(*deps))
+
+
+def test_all_ready_tasks_run_concurrently_with_fixed_roster(repo, auth, monkeypatch):
+    draft = _plan(*([()] * 10), tuple(f"task_{index:03}" for index in range(1, 10)))
+    draft["tasks"][-1]["task_id"] = "task_1000"
+    plan = Plan.model_validate(draft)
+
+    async def run():
+        git = await Git.open(repo)
+        actors = actor_module.Actors(auth, Settings(), team_cli.TokenCounter(None), ())
+        team = TeamRun(git, await git.checkout(), plan, TestCommand(_command()), actors,
+                       progress=lambda _: None, approve_test=lambda *_: False)
+        roster = {name: entry.assigned_agent for name, entry in team.state.tasks.items()}
+        team.store.initialize(team.state)
+        started = set()
+        ready = asyncio.Event()
+        dependent = asyncio.Event()
+
+        async def worker(task):
+            started.add(task.task_id)
+            if task.task_id == "task_1000":
+                dependent.set()
+            else:
+                if len(started) == 10:
+                    ready.set()
+                await ready.wait()
+                if task.task_id == "task_010":
+                    await dependent.wait()
+            team._status(task, "succeeded")
+
+        monkeypatch.setattr(team, "_run_task", worker)
+        await asyncio.wait_for(team._schedule(), 5)
+        assert started == set(roster) and len(set(roster.values())) == 11
+        assert {name: entry.assigned_agent for name, entry in team.state.tasks.items()} == roster
+
+    asyncio.run(run())
+
+
+def test_shell_proposal_resumes_fixed_team_and_reapproves_test(repo, auth, monkeypatch, agent_project):
+    subdirectory = repo / "nested"
+    subdirectory.mkdir()
+    (repo / "pytest.ini").write_text("[pytest]\ntestpaths = tests\n", encoding="utf-8")
+    _git(repo, "add", "pytest.ini")
+    _git(repo, "commit", "-m", "test configuration")
+    user_prompt = "Create a team to implement this"
+    settings = Settings(memory=MemorySettings(enabled=False))
+    approvals = []
+    completed_workers = []
+    interrupted_worker = asyncio.Event()
+
+    async def answer(purpose, request):
+        messages = json.loads(request.content)["messages"]
+        if purpose == "team_plan":
+            assert "testpaths = tests" in json.loads(messages[-1]["content"])["test_configuration"]["pytest.ini"]
+            return _response(json.dumps({"plan": _plan(()), "test_command": json.loads(_command())}))
+        if purpose == "team_review":
+            return _response('{"accepted":true,"findings":"Verified the patch"}')
+        assert purpose == "team_worker"
+        if messages[-1]["role"] == "user" and "只读方式答复" in messages[-1]["content"]:
+            assert "later question" in messages[-1]["content"]
+            return _response("Persistent teammate reply")
+        if messages[-1]["role"] == "user":
+            return _response(tool="WriteFile", arguments={"path": "result.txt", "content": "done"})
+        if not interrupted_worker.is_set():
+            interrupted_worker.set()
+            await asyncio.Future()
+        completed_workers.append(1)
+        return _response("Finished task")
+
+    _mock(monkeypatch, auth, answer, settings=settings)
+    monkeypatch.setattr(interactive, "load_auth", lambda _: auth)
+    monkeypatch.setattr(interactive, "load_settings", lambda _: settings)
+    monkeypatch.setattr(cli, "load_auth", lambda _: auth)
+    monkeypatch.setattr(cli, "load_settings", lambda _: settings)
+
+    def lead(request):
+        messages = json.loads(request.content)["messages"]
+        if messages[-1]["role"] == "user":
+            assert messages[-1]["content"] == user_prompt
+            return _response(tool="ProposeTeam", arguments={"task": user_prompt})
+        assert json.loads(messages[-1]["content"])["result"]["status"] == "proposed"
+        return _response("Waiting for approval")
+
+    monkeypatch.setattr(cli, "AsyncDeepSeekClient", lambda auth, settings, **options:
+                        AsyncDeepSeekClient(auth, settings, transport=httpx.MockTransport(lead), **options))
+    shell = CliRunner().invoke(cli.app, ["shell", "--workspace", str(subdirectory), "--no-stream", "--no-mcp"],
+                                input=f"{user_prompt}\n/exit\n")
+    assert shell.exit_code == 0, (shell.exception, shell.output)
+    team_id = re.search(r"team_[0-9a-f]{32}", shell.output)[0]
+    session_id = re.search(r"session_[0-9a-f]{32}", shell.stderr)[0]
+
+    async def until(predicate):
+        async with asyncio.timeout(20):
+            while not predicate():
+                await asyncio.sleep(0.02)
+
+    async def run():
+        git = await Git.open(repo)
+        store = TeamStore(git.team_root, team_id)
+        assert store.load().status == "proposed"
+        assert list((store.directory / "worktrees").iterdir()) == []
+        first = interactive.InteractiveTeams(agent_project, subdirectory, approvals.append)
+        try:
+            await first.command(session_id, ["approve", team_id], PermissionMode.DEFAULT, terminal=True)
+            await asyncio.wait_for(interrupted_worker.wait(), 20)
+        finally:
+            await first.close()
+        assert store.load().status == "cancelled"
+        interrupted = store.load().tasks["task_001"]
+        original_worktree = worktree_path(store.directory, "task_001")
+        assert (original_worktree / "result.txt").read_text(encoding="utf-8") == "done"
+
+        second = interactive.InteractiveTeams(agent_project, subdirectory, approvals.append)
+        try:
+            await second.command(session_id, ["retry", team_id, "task_001"], PermissionMode.DEFAULT, terminal=True)
+            await until(lambda: store.load().approval is not None)
+            before = store.load()
+            assert before.tasks["task_001"].assigned_agent == interrupted.assigned_agent
+            assert before.tasks["task_001"].attempt == 2
+            assert (original_worktree / "result.txt").exists()
+        finally:
+            await second.close()
+        assert store.load().status == "cancelled"
+        assert store.load().test_attempt == 0
+        assert list((store.directory / "worktrees").glob("integration*"))
+
+        third = interactive.InteractiveTeams(agent_project, subdirectory, approvals.append)
+        try:
+            await third.command(session_id, ["resume", team_id], PermissionMode.DEFAULT, terminal=True)
+            await until(lambda: store.load().approval is not None)
+            waiting = store.load()
+            assert waiting.tasks == before.tasks
+            assert waiting.integration_branch != before.integration_branch
+            await third.command(session_id, ["approve", team_id], PermissionMode.DEFAULT, terminal=True)
+            await until(lambda: store.load().status == "succeeded")
+            assert completed_workers == [1]
+            await until(lambda: team_id not in third._tasks)
+            tools = third.tools(session_id, PermissionMode.DEFAULT, automated=False)
+            send = next(tool for tool in tools if tool.name == "SendTeamMessage")
+            await send.execute({"team_id": team_id, "recipient": "agent_1", "text": "later question"})
+            await until(lambda: any(message.text == "Persistent teammate reply" for message in store.load().messages))
+            assert store.load().tasks["task_001"].worker_session == before.tasks["task_001"].worker_session
+            assert third.next_events(session_id) is not None
+        finally:
+            await third.close()
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("change", ["decline", "new_head", "dirty"])
@@ -205,8 +354,9 @@ class _Actors:
 
 def test_conflict_and_test_failure_repaired_and_changed_commit_reconfirmed(repo):
     class Actors(_Actors):
-        async def work(self, path, _audit, prompt, *, allowed_paths=None):
+        async def work(self, path, _audit, prompt, *, allowed_paths=None, lead=False):
             if allowed_paths is not None:
+                assert lead
                 assert allowed_paths == ["shared.txt"]
                 assert "<<<<<<<" in (path / "shared.txt").read_text()
                 (path / "shared.txt").write_text("left and right\n", encoding="utf-8")

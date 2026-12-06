@@ -57,7 +57,7 @@ class Git:
         self.team_root = primary.parent / ".smooth-code-worktrees" / key
 
     @classmethod
-    async def open(cls, workspace: Path) -> Git:
+    async def open(cls, workspace: Path, *, allow_subdirectory: bool = False) -> Git:
         try:
             workspace = workspace.resolve(strict=True)
         except (OSError, RuntimeError):
@@ -66,8 +66,13 @@ class Git:
             raise TeamError("Git 工作区必须是目录。")
         executable = find_program("git")
         initial = cls(workspace, executable, workspace, workspace)
-        root = Path((await initial.text("rev-parse", "--show-toplevel")).strip()).resolve()
-        if root != workspace:
+        try:
+            root = Path((await initial.text("rev-parse", "--show-toplevel")).strip()).resolve()
+        except TeamError as error:
+            if allow_subdirectory:
+                raise TeamError("组队需要在 Git 工作区内启动。") from error
+            raise
+        if root != workspace and not allow_subdirectory:
             raise TeamError("团队工作区必须是 Git 仓库根目录。")
         common = Path((await initial.text("rev-parse", "--path-format=absolute", "--git-common-dir")).strip()).resolve()
         registrations = await initial.registrations()

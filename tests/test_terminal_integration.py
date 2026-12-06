@@ -1,10 +1,13 @@
 import asyncio
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 
 import httpx
 import pytest
+from prompt_toolkit.document import Document
 from typer.testing import CliRunner
 
 from smooth_code import cli
@@ -178,7 +181,7 @@ def test_parallel_recovery_reuses_fast_result_after_cancellation(workspace, auth
 def test_shell_switches_sessions_and_only_overrides_new_turn_permissions(workspace, monkeypatch, agent_project):
     calls = []
 
-    def agent(prompt, stream, system, path, mode, identifier, **options):
+    async def agent(prompt, stream, system, path, mode, identifier, **options):
         calls.append((prompt, mode, identifier, options))
         if prompt == "interrupted":
             raise cli.typer.Exit(130)
@@ -202,6 +205,56 @@ def test_shell_switches_sessions_and_only_overrides_new_turn_permissions(workspa
     assert [row["id"] for row in default_workspace.list()] == [local_session]
     assert second[:3] == ("second", PermissionMode.TRUST, another)
     assert '"metrics": null' in result.stdout
+
+
+def test_team_event_wakes_main_agent_and_restores_prompt_draft(workspace, monkeypatch, agent_project):
+    class Teams:
+        def __init__(self, *_):
+            self.changed = asyncio.Event()
+            self.events = []
+
+        def next_events(self, identifier):
+            return ("team_test", 1, self.events.copy()) if self.events else None
+
+        def acknowledge(self, team_id, end, identifier):
+            assert (team_id, end) == ("team_test", 1)
+            self.events.clear()
+
+        async def close(self):
+            assert not self.events
+
+    calls = []
+    draft = Document("a partially typed prompt", cursor_position=9)
+    terminal = SimpleNamespace(isatty=lambda: True)
+    monkeypatch.setattr(cli, "sys", SimpleNamespace(stdin=terminal, stdout=terminal))
+    monkeypatch.setattr(cli, "InteractiveTeams", Teams)
+    monkeypatch.setattr(cli, "patch_stdout", nullcontext)
+
+    class Reader:
+        attempts = 0
+        default_buffer = SimpleNamespace(document=draft)
+
+        async def prompt_async(self, _, *, default):
+            self.attempts += 1
+            if self.attempts == 1:
+                return "Start a team"
+            if self.attempts == 2:
+                teams = calls[0][2]
+                teams.events.append("A teammate completed its task")
+                teams.changed.set()
+                await asyncio.Future()
+            assert default == draft
+            return "/exit"
+
+    async def agent(prompt, stream, system, path, mode, identifier, *, teams, team_event=None, **options):
+        calls.append((prompt, mode, teams, team_event))
+
+    monkeypatch.setattr(cli, "PromptSession", Reader)
+    monkeypatch.setattr(cli, "_agent", agent)
+    asyncio.run(cli._shell(workspace, False, True))
+    assert len(calls) == 2
+    assert "A teammate completed its task" in calls[1][0]
+    assert calls[1][1] is PermissionMode.PLAN and calls[1][3] == "team_test:1"
 
 
 @pytest.mark.parametrize("terminal", [False, True])

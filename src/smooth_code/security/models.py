@@ -18,6 +18,7 @@ class Operation(StrEnum):
     CREATE = "create"
     WRITE = "write"
     COMMAND = "command"
+    TEAM = "team"
 
 
 class Approval(StrEnum):

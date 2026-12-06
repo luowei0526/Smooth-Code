@@ -32,6 +32,7 @@ class Record(BaseModel):
     permission_mode: PermissionMode | None = None
     skipped: str | None = None
     mcp_tools: dict[str, str] | None = None
+    team_event: str | None = None
 
 
 type RequestKind = Literal["request", "summary_request", "context_summary_request", "memory_update_request"]
@@ -178,7 +179,9 @@ class SessionJournal:
         if self._clean(data) != data:
             raise SessionError("会话内容包含已配置的 API Key，已停止处理。")
 
-    def begin(self, message: UserMessage, mode: PermissionMode, system: SystemMessage | None) -> None:
+    def begin(
+        self, message: UserMessage, mode: PermissionMode, system: SystemMessage | None, *, team_event: str | None = None,
+    ) -> None:
         if self.incomplete:
             raise SessionError(f"上一轮尚未完成，请使用 session resume {self.id}。")
         if system is not None and self.records:
@@ -190,7 +193,7 @@ class SessionJournal:
         self.step = 0
         if system is not None:
             self._record(system)
-        self._record(message, permission_mode=mode)
+        self._record(message, permission_mode=mode, team_event=team_event)
         self.status("running")
 
     def status(self, status: str) -> None:

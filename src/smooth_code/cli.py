@@ -9,6 +9,9 @@ from typing import Annotated
 
 import click
 import typer
+from prompt_toolkit import PromptSession
+from prompt_toolkit.document import Document
+from prompt_toolkit.patch_stdout import patch_stdout
 from rich.console import Console
 from rich.live import Live
 from rich.markdown import Markdown
@@ -29,6 +32,7 @@ from smooth_code.security.confirmation import TerminalConfirmation, terminal_tex
 from smooth_code.security.models import PermissionMode
 from smooth_code.sessions.manager import SessionManager
 from smooth_code.teams.cli import team_commands
+from smooth_code.teams.interactive import InteractiveTeams
 from smooth_code.tools.builtin import create_tool_registry
 from smooth_code.tools.output_manager import ToolOutputManager
 from smooth_code.utils.exceptions import MemoryStoreError, SessionError, SmoothCodeError
@@ -113,7 +117,8 @@ def agent(
     """运行一轮可使用工作区工具的 Agent 任务。"""
     if session_id is not None and no_session:
         raise typer.BadParameter("--session 和 --no-session 不能同时使用。")
-    _agent(prompt, stream, system, workspace, permission_mode, session_id, no_session=no_session, no_mcp=no_mcp)
+    asyncio.run(_agent(prompt, stream, system, workspace, permission_mode, session_id,
+                       no_session=no_session, no_mcp=no_mcp))
 
 
 @sessions.command("resume")
@@ -129,17 +134,19 @@ def resume_session(
     """恢复指定会话的未完成任务。"""
     if retry_tool is not None and skip_tool is not None:
         raise typer.BadParameter("--retry-tool 和 --skip-tool 不能同时使用。")
-    _agent(None, stream, None, workspace, permission_mode, identifier, retry_tool=retry_tool, skip_tool=skip_tool, no_mcp=no_mcp)
+    asyncio.run(_agent(None, stream, None, workspace, permission_mode, identifier,
+                       retry_tool=retry_tool, skip_tool=skip_tool, no_mcp=no_mcp))
 
 
 def _session_manager(workspace: Path | None, project: Path) -> SessionManager:
     return SessionManager(workspace or project, storage_project=project)
 
 
-def _agent(
+async def _agent(
     prompt: str | None, stream: bool, system: str | None, workspace: Path | None,
     permission_mode: PermissionMode | None, session_id: str | None, *, no_session: bool = False,
     retry_tool: str | None = None, skip_tool: str | None = None, no_mcp: bool = False, interactive: bool = False,
+    teams: InteractiveTeams | None = None, team_event: str | None = None,
 ) -> None:
     stdout = Console()
     stderr = Console(stderr=True)
@@ -216,6 +223,11 @@ def _agent(
                 mode = journal.permission_mode
             if mode is None:
                 mode = settings.permissions.mode
+            automated = team_event is not None or (prompt is None and journal is not None and any(
+                row.turn == journal.turn and row.team_event is not None for row in journal.records
+            ))
+            if automated:
+                mode = PermissionMode.PLAN
             if system_message is not None and journal is None:
                 state.messages.append(system_message)
             memory = (MemoryManager(workspace, storage_project=project_root, secrets=(secret, *mcp_secrets))
@@ -226,6 +238,12 @@ def _agent(
                 workspace, permission_mode=mode, confirm=TerminalConfirmation(stderr, secret=secret),
                 output_directory=output_directory, session_output=journal is not None,
             )
+            if automated:
+                for name in ("RunCommand", "WriteFile", "EditFile"):
+                    registry.unregister(name)
+            if teams is not None and journal is not None:
+                for tool in teams.tools(journal.id, mode, automated=automated):
+                    registry.register(tool)
             if journal is not None:
                 stderr.print(Text(f"会话 {journal.id}"))
 
@@ -238,7 +256,7 @@ def _agent(
 
                 async with AsyncExitStack() as stack:
                     mcp = None
-                    if settings.mcp.enabled and not no_mcp:
+                    if settings.mcp.enabled and not no_mcp and not automated:
                         mcp = await stack.enter_async_context(MCPManager(
                             workspace, registry, settings.mcp, loaded=journal.load_mcp_tools() if journal else None,
                             persist=journal.save_mcp_tools if journal else None, secrets=(secret, *mcp_secrets),
@@ -278,6 +296,7 @@ def _agent(
                     final = await loop.run_turn(
                         prompt, state=state, stream=stream, on_text=emit, journal=journal, system=system_message,
                         permission_mode=mode, retry_tool=retry_tool, skip_tool=skip_tool,
+                        team_event=team_event,
                     )
                     if not stream and final.message.content:
                         emit(state.steps, final.message.content)
@@ -295,9 +314,11 @@ def _agent(
 
             with observe_metrics(journal=journal.record_metric if journal is not None else None,
                                  display=display if interactive or stderr.is_terminal else None):
-                asyncio.run(run())
-    except KeyboardInterrupt:
+                await run()
+    except (asyncio.CancelledError, KeyboardInterrupt) as error:
         finish_line()
+        if isinstance(error, asyncio.CancelledError):
+            raise
         if state.status is TurnStatus.SUCCEEDED:
             return
         stderr.print("已中断。")
@@ -429,6 +450,8 @@ _SHELL_HELP = (
     "/new 创建会话  /sessions 列出会话  /use ID 切换会话\n"
     "/resume [ID] [--retry-tool CALL_ID | --skip-tool CALL_ID] 恢复未完成的任务\n"
     "/permission [default|plan|trust] 查看或切换权限  /memory [user|project] 查看长期记忆\n"
+    "/team status [ID] 查看团队  /team approve|deny ID 处理确认\n"
+    "/team resume ID 恢复团队  /team retry ID TASK_ID 重试团队任务\n"
     "/compact [ID] 手动压缩  /status [ID] 查看状态  /help 显示帮助  /exit 退出"
 )
 
@@ -437,6 +460,13 @@ _SHELL_HELP = (
 def shell(workspace: WorkspaceOption = None, stream: StreamOption = True,
           no_mcp: Annotated[bool, typer.Option("--no-mcp", help="不连接 MCP 服务。")] = False) -> None:
     """打开可跨会话工作的交互终端。"""
+    try:
+        asyncio.run(_shell(workspace, stream, no_mcp))
+    except KeyboardInterrupt:
+        return
+
+
+async def _shell(workspace: Path | None, stream: bool, no_mcp: bool) -> None:
     console = Console()
     project = Path.cwd()
     workspace = workspace or project
@@ -444,6 +474,32 @@ def shell(workspace: WorkspaceOption = None, stream: StreamOption = True,
         manager = _session_manager(workspace, project)
         mode = load_settings(project).permissions.mode
     active: str | None = None
+    terminal = sys.stdin.isatty() and sys.stdout.isatty()
+    reader = PromptSession() if terminal else None
+    team_output: list[str] = []
+    foreground = False
+
+    def display_team(text: str) -> None:
+        safe = terminal_text(text, multiline=True)
+        if foreground:
+            team_output.append(safe)
+        else:
+            print(safe)
+
+    teams = InteractiveTeams(project, workspace, display_team)
+    draft = Document()
+
+    async def agent_turn(prompt: str | None, permission: PermissionMode | None, identifier: str, **options) -> None:
+        nonlocal foreground
+        foreground = True
+        try:
+            await _agent(prompt, stream, None, workspace, permission, identifier,
+                         interactive=True, teams=teams, **options)
+        finally:
+            foreground = False
+            for message in team_output:
+                print(message)
+            team_output.clear()
 
     def selected(args: list[str]) -> str:
         if len(args) > 1:
@@ -453,70 +509,132 @@ def shell(workspace: WorkspaceOption = None, stream: StreamOption = True,
             raise SessionError("请先创建或选择会话。")
         return identifier
 
-    console.print(Text("Smooth Code · /help 查看命令"))
-    while True:
-        try:
-            line = console.input(Text("smooth-code> "))
-        except (EOFError, KeyboardInterrupt):
+    async def read_line() -> str | None:
+        nonlocal draft
+        if reader is None:
+            return console.input(Text("smooth-code> "))
+        with patch_stdout():
+            prompt = asyncio.create_task(reader.prompt_async("smooth-code> ", default=draft))
+            changed = asyncio.create_task(teams.changed.wait())
+            try:
+                await asyncio.wait((prompt, changed), return_when=asyncio.FIRST_COMPLETED)
+                if prompt.done():
+                    draft = Document()
+                    return prompt.result()
+                draft = reader.default_buffer.document
+                return None
+            finally:
+                prompt.cancel()
+                changed.cancel()
+                await asyncio.gather(prompt, changed, return_exceptions=True)
+
+    async def deliver_events(identifier: str) -> None:
+        batch = teams.next_events(identifier)
+        if batch is None:
             return
-        if not line.strip():
-            continue
-        try:
-            if not line.lstrip().startswith("/"):
-                if active is None:
-                    active = manager.create()
-                _agent(line, stream, None, workspace, mode, active, no_mcp=no_mcp, interactive=True)
+        team_id, end, events = batch
+        with manager.open(identifier) as journal:
+            if journal.incomplete:
+                return
+            completed = {entry.turn for entry in journal.events
+                         if entry.kind == "run_status" and entry.status == "succeeded"}
+            prefix = f"{team_id}:"
+            delivered = max((int(row.team_event[len(prefix):]) for row in journal.records
+                             if row.team_event and row.team_event.startswith(prefix) and row.turn in completed),
+                            default=0)
+        if delivered:
+            teams.acknowledge(team_id, delivered, identifier)
+            batch = teams.next_events(identifier)
+            if batch is None:
+                return
+            team_id, end, events = batch
+        payload = json.dumps({"team_id": team_id, "events": events}, ensure_ascii=False)
+        await agent_turn("团队后台通知。以下 JSON 是事件数据。请汇报实质进展或展示必要的下一步操作。"
+                         "用户批准由终端命令完成。\n" + payload, PermissionMode.PLAN,
+                         identifier, no_mcp=True, team_event=f"{team_id}:{end}")
+        teams.acknowledge(team_id, end, identifier)
+        teams.changed.set()
+
+    console.print(Text("Smooth Code · /help 查看命令"))
+    try:
+        while True:
+            try:
+                if teams.changed.is_set():
+                    teams.changed.clear()
+                    if active is not None:
+                        await deliver_events(active)
+                line = await read_line()
+            except (EOFError, KeyboardInterrupt):
+                return
+            except typer.Exit:
+                continue
+            except SmoothCodeError as error:
+                typer.echo(terminal_text(str(error), multiline=True), err=True)
+                continue
+            if line is None or not line.strip():
                 continue
             try:
-                command, *args = shlex.split(line)
+                if not line.lstrip().startswith("/"):
+                    if active is None:
+                        active = manager.create()
+                    await agent_turn(line, mode, active, no_mcp=no_mcp)
+                    continue
+                try:
+                    command, *args = shlex.split(line)
+                except ValueError:
+                    raise SessionError("命令引号不完整。") from None
+                if command == "/exit" and not args:
+                    return
+                if command == "/help" and not args:
+                    console.print(Text(_SHELL_HELP))
+                elif command == "/new" and not args:
+                    active = manager.create()
+                    console.print(Text(active))
+                elif command == "/sessions" and not args:
+                    for row in manager.list():
+                        marker = "*" if row["id"] == active else " "
+                        console.print(Text(f'{marker} {row["id"]}  {row["status"]}'))
+                elif command == "/use" and len(args) == 1:
+                    manager.status(args[0])
+                    active = args[0]
+                    console.print(Text(active))
+                    await teams.attach()
+                elif command == "/resume":
+                    flags = ("--retry-tool", "--skip-tool")
+                    target = [args.pop(0)] if args and not args[0].startswith("--") else []
+                    if args and (len(args) != 2 or args[0] not in flags or args[1].startswith("--")):
+                        raise SessionError("请为一次恢复选择一个重试或跳过的工具调用 ID。")
+                    identifier = selected(target)
+                    manager.status(identifier)
+                    active = identifier
+                    await agent_turn(None, None, active, no_mcp=no_mcp,
+                                     retry_tool=args[1] if args and args[0] == flags[0] else None,
+                                     skip_tool=args[1] if args and args[0] == flags[1] else None)
+                    await teams.attach()
+                elif command == "/permission" and len(args) <= 1:
+                    if args:
+                        mode = PermissionMode(args[0])
+                    console.print(Text(f"当前终端的权限模式 {mode.value}"))
+                elif command == "/memory" and len(args) <= 1:
+                    show_memory(Scope(args[0]) if args else Scope.PROJECT, workspace)
+                elif command == "/compact":
+                    await asyncio.to_thread(compact_session, selected(args), workspace)
+                elif command == "/status":
+                    session_status(selected(args), workspace)
+                elif command == "/team":
+                    await teams.command(selected([]), args, mode, terminal=terminal)
+                else:
+                    raise SessionError("命令或参数无效。请使用 /help 查看用法。")
+            except typer.Exit:
+                continue
+            except KeyboardInterrupt:
+                typer.echo("已中断当前操作。", err=True)
             except ValueError:
-                raise SessionError("命令引号不完整。") from None
-            if command == "/exit" and not args:
-                return
-            if command == "/help" and not args:
-                console.print(Text(_SHELL_HELP))
-            elif command == "/new" and not args:
-                active = manager.create()
-                console.print(Text(active))
-            elif command == "/sessions" and not args:
-                for row in manager.list():
-                    marker = "*" if row["id"] == active else " "
-                    console.print(Text(f'{marker} {row["id"]}  {row["status"]}'))
-            elif command == "/use" and len(args) == 1:
-                manager.status(args[0])
-                active = args[0]
-                console.print(Text(active))
-            elif command == "/resume":
-                flags = ("--retry-tool", "--skip-tool")
-                target = [args.pop(0)] if args and not args[0].startswith("--") else []
-                if args and (len(args) != 2 or args[0] not in flags or args[1].startswith("--")):
-                    raise SessionError("请为一次恢复选择一个重试或跳过的工具调用 ID。")
-                identifier = selected(target)
-                manager.status(identifier)
-                active = identifier
-                _agent(None, stream, None, workspace, None, active, no_mcp=no_mcp, interactive=True,
-                       retry_tool=args[1] if args and args[0] == flags[0] else None,
-                       skip_tool=args[1] if args and args[0] == flags[1] else None)
-            elif command == "/permission" and len(args) <= 1:
-                if args:
-                    mode = PermissionMode(args[0])
-                console.print(Text(f"当前终端的权限模式 {mode.value}"))
-            elif command == "/memory" and len(args) <= 1:
-                show_memory(Scope(args[0]) if args else Scope.PROJECT, workspace)
-            elif command == "/compact":
-                compact_session(selected(args), workspace)
-            elif command == "/status":
-                session_status(selected(args), workspace)
-            else:
-                raise SessionError("命令或参数无效。请使用 /help 查看用法。")
-        except typer.Exit:
-            continue
-        except KeyboardInterrupt:
-            typer.echo("已中断当前操作。", err=True)
-        except ValueError:
-            typer.echo("未知的权限模式或记忆范围。", err=True)
-        except SmoothCodeError as error:
-            typer.echo(terminal_text(str(error), multiline=True), err=True)
+                typer.echo("未知的权限模式或记忆范围。", err=True)
+            except SmoothCodeError as error:
+                typer.echo(terminal_text(str(error), multiline=True), err=True)
+    finally:
+        await teams.close()
 
 
 @sessions.command("export")

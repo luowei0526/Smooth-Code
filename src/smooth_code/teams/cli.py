@@ -13,7 +13,7 @@ from smooth_code.security.confirmation import terminal_text
 from smooth_code.security.models import PermissionMode
 from smooth_code.teams.actors import Actors, forbidden_path
 from smooth_code.teams.git import Git
-from smooth_code.teams.models import Plan, TeamState, task_branch, worktree_path
+from smooth_code.teams.models import Plan, TeamState, attempt_name, task_branch, worktree_path
 from smooth_code.teams.runner import TeamRun, TestCommand
 from smooth_code.teams.store import TeamStore, checked_directory
 from smooth_code.utils.exceptions import SmoothCodeError, TeamError
@@ -34,7 +34,7 @@ def _confirm(prompt: str) -> bool:
 def _render_plan(plan: Plan, branch: str, base: str, command: list[str]) -> None:
     _say(f"基准 {branch} · {base}\n方案 {plan.approach}\n整合 {plan.integration}")
     ordered = plan.ordered()
-    _say(f"团队共 {len(ordered)} 个成员，最多同时运行 3 个。")
+    _say(f"团队共 {len(ordered)} 个成员，每个任务固定分配一名成员。")
     for index, task in enumerate(ordered, 1):
         dependencies = ", ".join(task.dependencies) or "无"
         _say(f"{task.task_id} → agent_{index} · 依赖 {dependencies}\n"
@@ -121,8 +121,12 @@ def cleanup_team(
         with store.lock():
             state = store.load()
             registered = await git.registrations()
-            names = [task.task_id for task in state.plan.ordered()]
-            for name in [*names, "integration", "test_1", "test_2"]:
+            names = [attempt_name(task.task_id, attempt) for task in state.plan.ordered()
+                     for attempt in range(1, state.tasks[task.task_id].attempt + 1)]
+            names.extend(attempt_name("integration", attempt)
+                         for attempt in range(1, max(1, state.integration_attempt) + 1))
+            names.extend(f"test_{attempt}" for attempt in range(1, max(2, state.test_attempt) + 1))
+            for name in names:
                 directory = worktree_path(store.directory, name)
                 if directory not in registered:
                     continue
@@ -144,8 +148,7 @@ def cleanup_team(
 async def _delete_branches(git: Git, store: TeamStore, state: TeamState) -> None:
     if state.status != "succeeded" or state.integration_commit is None:
         raise TeamError("仅可删除已通过整体验收的任务分支。")
-    integration = task_branch(store.id, "integration")
-    destination = await git.ref(integration)
+    destination = await git.ref(state.integration_branch)
     if not await git.is_ancestor(state.integration_commit, destination):
         raise TeamError("整合分支已改变，已保留任务分支。")
     registered = set((await git.registrations()).values())

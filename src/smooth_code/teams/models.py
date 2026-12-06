@@ -5,7 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 
 from smooth_code.utils.exceptions import TeamError
 
-TaskID = Annotated[str, StringConstraints(pattern=r"^task_[0-9]{3}$")]
+TaskID = Annotated[str, StringConstraints(pattern=r"^task_[0-9]{3,}$")]
 TeamID = Annotated[str, StringConstraints(pattern=r"^team_[0-9a-f]{32}$")]
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
 SHA = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{40}([0-9a-f]{24})?$")]
@@ -19,14 +19,14 @@ class StrictModel(BaseModel):
 class Task(StrictModel):
     task_id: TaskID
     description: Text
-    dependencies: Annotated[list[TaskID], Field(max_length=7)]
+    dependencies: list[TaskID]
     acceptance_criteria: Text
 
 
 class Plan(StrictModel):
     approach: Text
     integration: Text
-    tasks: Annotated[list[Task], Field(min_length=1, max_length=8)]
+    tasks: Annotated[list[Task], Field(min_length=1)]
 
     @model_validator(mode="after")
     def validate_graph(self):
@@ -68,6 +68,21 @@ class TaskProgress(StrictModel):
     status: TaskStatus = "pending"
     commit: SHA | None = None
     reason: str | None = None
+    attempt: Annotated[int, Field(ge=1)] = 1
+    worker_session: Annotated[str, StringConstraints(pattern=r"^session_[0-9a-f]{32}$")] | None = None
+    mailbox_cursor: Annotated[int, Field(ge=0)] = 0
+
+
+class TeamMessage(StrictModel):
+    sender: str
+    recipient: str
+    text: Text
+
+
+class TestApproval(StrictModel):
+    commit: SHA
+    changes: str
+    command: list[str]
 
 
 class TeamState(StrictModel):
@@ -78,12 +93,24 @@ class TeamState(StrictModel):
     plan: Plan
     test_command: list[str]
     tasks: dict[str, TaskProgress]
-    status: Literal["running", "failed", "cancelled", "awaiting_verification", "succeeded"] = "running"
+    status: Literal["proposed", "denied", "running", "failed", "cancelled", "awaiting_verification", "succeeded"] = "running"
     integration_branch: str
     integration_commit: SHA | None = None
     reason: str | None = None
     test_exit_code: int | None = None
     test_log: str | None = None
+    session_id: str | None = None
+    executable_identity: list[int] | None = None
+    integration_attempt: Annotated[int, Field(ge=0)] = 0
+    test_attempt: Annotated[int, Field(ge=0)] = 0
+    approval: TestApproval | None = None
+    messages: list[TeamMessage] = Field(default_factory=list)
+    events: list[str] = Field(default_factory=list)
+    delivered_events: int = 0
+
+
+def attempt_name(name: str, attempt: int) -> str:
+    return name if attempt <= 1 else f"{name}-retry-{attempt}"
 
 
 def task_branch(team: str, task: str) -> str:
