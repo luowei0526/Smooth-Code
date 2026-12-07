@@ -94,6 +94,7 @@ uv run smooth-code agent --workspace 'D:\Projects\my-project' '找出 README 中
 | `ReadFile` | 分页读取 UTF-8 文本，行号从 1 开始 |
 | `WriteFile` | 在已有目录中创建 UTF-8 文件，传 `overwrite=true` 可覆盖 |
 | `EditFile` | 替换唯一匹配的文本，或用 `edits` 一次提交同一文件内最多 20 处精确替换 |
+| `DeleteFile` | 按路径直接删除一个普通文件，成功时返回路径 |
 | `ListDirectory` | 列出直接子项的名称和类型 |
 | `SearchFiles` | 使用相对 glob 查找文件，支持过滤和分页 |
 | `SearchText` | 搜索字面文本或正则，返回路径、行号、匹配预览和可选上下文 |
@@ -141,9 +142,11 @@ uv run smooth-code agent --permission-mode plan '审阅项目结构并给出修�
 
 | 模式 | 工具行为 |
 | --- | --- |
-| `default` | 自动允许计算、工作区内读取、Python 版本查询及仅创建新文件。普通命令、覆盖、编辑和工作区外访问需要既有永久授权或交互确认 |
+| `default` | 自动允许计算、工作区内读取和 Python 版本查询，以及在工作区内新建、编辑、覆盖和删除单个文件。直接运行工作区内的受支持脚本也可免审批，其余命令和工作区外访问需要已有授权或交互确认 |
 | `plan` | 允许计算、读取和 Python 版本查询，外部读取和外部 `cwd` 的版本查询需要授权。普通命令和所有写入均被拒绝 |
 | `trust` | 自动允许通过路径和工具检查的操作，包括工作区外访问 |
+
+默认模式下，可免审批直接运行工作区内已存在的脚本。支持 Smooth Code 自带的 Python 解释器，以及 PATH 中工作区之外的 Bash、sh、Node.js、PowerShell（`-File`）、Ruby、Perl 和 PHP。示例包括 `python -X utf8 attention.py`、`node build.mjs` 和 `pwsh -File build.ps1`。命令的工作目录也须位于工作区内，脚本路径仍须通过受保护路径和链接检查。内联命令、Python 模块入口和其他命令形式按普通命令审批。子进程按当前操作系统用户权限运行。
 
 终端确认显示工具、目标和参数，并标出工作区外访问。`RunCommand` 按显式 `cwd` 判断是否涉及外部工作目录。选择 `a` 允许一次、`p` 永久允许或 `d` 拒绝。交互式 Shell 还可按 `s` 在当前会话内复用授权，即使切换到其他会话再切回来也有效，退出 Shell 后失效。较长参数可用 `v` 展开。Windows 上按单键选择，其他终端输入选项后按 Enter。无交互终端时需要确认的调用会被拒绝。
 

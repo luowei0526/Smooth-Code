@@ -54,6 +54,10 @@ class EditFileArguments(Arguments):
         return self
 
 
+class DeleteFileArguments(Arguments):
+    path: RelativePath
+
+
 class DirectoryArguments(Arguments):
     path: RelativePath = "."
 
@@ -74,6 +78,9 @@ class FileTools:
                         access=ToolAccess(Operation.CREATE, "path", overwrite_argument="overwrite", allow_external_path=True))
         yield make_tool("EditFile", "Replace unique exact text in one UTF-8 file. Use edits for an atomic batch.",
                         EditFileArguments, self.edit_file, access=ToolAccess(Operation.WRITE, "path", allow_external_path=True))
+        yield make_tool("DeleteFile", "Permanently delete one regular file. External absolute paths are subject to permissions.",
+                        DeleteFileArguments, self.delete_file,
+                        access=ToolAccess(Operation.DELETE, "path", allow_external_path=True))
         yield make_tool("ListDirectory", "List immediate directory entries, including their types.",
                         DirectoryArguments, self.list_directory,
                         access=ToolAccess(Operation.READ, "path", parallel_safe=True, allow_external_path=True))
@@ -96,6 +103,11 @@ class FileTools:
         data = _encode_text(args.content, WRITE_BYTES)
         _write_atomically(path, data, overwrite=args.overwrite)
         return {"path": self.workspace.display_path(path), "bytes_written": len(data)}
+
+    async def delete_file(self, args: DeleteFileArguments) -> JsonValue:
+        path = self.workspace.file(args.path)
+        path.unlink()
+        return {"path": self.workspace.display_path(path)}
 
     async def edit_file(self, args: EditFileArguments) -> JsonValue:
         path = self.workspace.file(args.path)

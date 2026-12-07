@@ -200,17 +200,23 @@ def test_recovery_replays_only_when_safe(manager, auth, monkeypatch, interruptio
         assert len(list(journal.output_directory.glob("tool_*.json"))) == 1
 
 
-def test_skip_unknown_blocks_equivalent_write_with_new_id(manager, auth, monkeypatch):
+@pytest.mark.parametrize("tool", ["WriteFile", "DeleteFile"])
+def test_skip_unknown_blocks_equivalent_file_change_with_new_id(manager, auth, monkeypatch, tool):
     identifier = manager.create()
+    target = manager.workspace / "note.txt"
+    options = {"content": "once"} if tool == "WriteFile" else {}
+    repeated_options = (options | {"overwrite": False}) if tool == "WriteFile" else {}
+    if tool == "DeleteFile":
+        target.write_text("before", encoding="utf-8")
+
     def respond(request):
         messages = json.loads(request.content)["messages"]
         if messages[-1]["role"] == "user":
-            return response({"tool_calls": [tool_call("original", "WriteFile", path="note.txt", content="once")]}, "tool_calls")
+            return response({"tool_calls": [tool_call("original", tool, path="note.txt", **options)]}, "tool_calls")
         last = messages[-1]
         assert json.loads(last["content"])["error"] == "tool_outcome_unknown"
         if last["tool_call_id"] == "original":
-            return response({"tool_calls": [tool_call("new-id", "WriteFile", path=str(manager.workspace / "note.txt"),
-                                                      content="once", overwrite=False)]}, "tool_calls")
+            return response({"tool_calls": [tool_call("new-id", tool, path=str(target), **repeated_options)]}, "tool_calls")
         return response({"content": "outcome unknown"})
 
     with monkeypatch.context() as patch:
@@ -218,7 +224,10 @@ def test_skip_unknown_blocks_equivalent_write_with_new_id(manager, auth, monkeyp
             raise OSError
         patch.setattr(SessionJournal, "result", fail)
         with pytest.raises(SessionError):
-            run_turn(manager, identifier, auth, respond, prompt="write")
+            run_turn(manager, identifier, auth, respond, prompt="change the file")
+    assert target.exists() is (tool == "WriteFile")
+    with pytest.raises(SessionError, match="original"):
+        run_turn(manager, identifier, auth, respond)
     result = run_turn(manager, identifier, auth, respond, skip="original")
     assert result.message.content == "outcome unknown"
     with manager.open(identifier) as journal:

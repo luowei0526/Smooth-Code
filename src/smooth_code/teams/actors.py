@@ -149,11 +149,11 @@ class Actors:
             for tool in tools:
                 registry.register(tool)
             if read_only:
-                for name in ("RunCommand", "WriteFile", "EditFile"):
+                for name in ("RunCommand", "WriteFile", "EditFile", "DeleteFile"):
                     registry.unregister(name)
             workspace = Workspace(path)
             allowed = {workspace.path(item) for item in allowed_paths} if allowed_paths is not None else None
-            for name in (() if read_only else ("WriteFile", "EditFile")):
+            for name in (() if read_only else ("WriteFile", "EditFile", "DeleteFile")):
                 tool = registry.get(name)
                 assert tool is not None
                 registry.unregister(name)

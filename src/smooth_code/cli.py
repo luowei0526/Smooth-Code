@@ -265,7 +265,7 @@ async def _agent(
             for tool in skills.tools():
                 registry.register(tool)
             if automated:
-                for name in ("RunCommand", "WriteFile", "EditFile"):
+                for name in ("RunCommand", "WriteFile", "EditFile", "DeleteFile"):
                     registry.unregister(name)
             if teams is not None and journal is not None:
                 for tool in teams.tools(journal.id, mode, automated=automated):

@@ -410,7 +410,7 @@ def test_cli_agent_finishes_reasoning_line_on_interrupt(monkeypatch, auth, agent
 
 def test_cli_workspace_tools_are_selectable_and_return_results(monkeypatch, auth, empty_skill_catalog):
     expected = {
-        "calculator", "ReadFile", "WriteFile", "EditFile", "ListDirectory",
+        "calculator", "ReadFile", "WriteFile", "EditFile", "DeleteFile", "ListDirectory",
         "SearchFiles", "SearchText", "RunCommand", "ReadToolOutput",
         "GitStatus", "GitDiff", "FindDefinition", "FindReferences", "GetDiagnostics", "GetPythonPackageVersion",
     }

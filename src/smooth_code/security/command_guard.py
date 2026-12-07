@@ -1,6 +1,7 @@
 import os
 import shlex
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 from pydantic import JsonValue
@@ -10,12 +11,80 @@ from smooth_code.tools.base import ToolInputError
 
 _BLOCKED = frozenset({"format", "diskpart", "mkfs", "shutdown", "reboot", "poweroff", "halt"})
 _PYTHON_NAMES = ("python", "python.exe")
+_PYTHON_SCRIPT_FLAGS = frozenset({"-B", "-E", "-I", "-S", "-s", "-u", "-Xutf8"})
+_SCRIPT_SUFFIXES = {
+    "bash": {".sh", ".bash"}, "sh": {".sh"}, "node": {".js", ".mjs", ".cjs"},
+    "ruby": {".rb"}, "perl": {".pl"}, "php": {".php"},
+    "powershell": {".ps1"}, "pwsh": {".ps1"},
+}
+_POWERSHELL_SCRIPT_FLAGS = frozenset({"-noprofile", "-nologo", "-noninteractive"})
 _WINDOWS_EXTENSIONS = (".exe", ".com")
 _BLOCKED_MESSAGE = "此命令在黑名单中，不允许执行！"
 
 
 def is_version_probe(executable: JsonValue, argv: JsonValue) -> bool:
     return executable in _PYTHON_NAMES and argv in (["--version"], ["-V"])
+
+
+def is_workspace_script(
+    executable: str, program: Path, argv: list[str], cwd: Path, workspace: Path,
+    checked_file: Callable[[str], Path],
+) -> bool:
+    if executable in _PYTHON_NAMES or Path(executable) == Path(sys.executable):
+        suffixes = {".py", ".pyw"}
+        script_arg = _python_script_argument(argv)
+    else:
+        name = command_name(executable)
+        suffixes = _SCRIPT_SUFFIXES.get(name, set())
+        if (not suffixes or executable.casefold() not in (name, f"{name}.exe")
+                or program.is_relative_to(workspace)):
+            return False
+        try:
+            if program.resolve(strict=True).is_relative_to(workspace):
+                return False
+        except (OSError, RuntimeError, ValueError):
+            return False
+        script_arg = _script_argument(name, argv)
+    if script_arg is None or script_arg.startswith("-"):
+        return False
+
+    script = Path(script_arg)
+    if script.suffix.lower() not in suffixes or (script.anchor and not script.is_absolute()):
+        return False
+    try:
+        checked_file(str(cwd / script))
+    except (OSError, ToolInputError):
+        return False
+    return True
+
+
+def _python_script_argument(argv: list[str]) -> str | None:
+    index = 0
+    while index < len(argv):
+        if argv[index] in _PYTHON_SCRIPT_FLAGS:
+            index += 1
+        elif argv[index:index + 2] == ["-X", "utf8"]:
+            index += 2
+        else:
+            break
+    return _first_positional(argv[index:])
+
+
+def _script_argument(interpreter: str, argv: list[str]) -> str | None:
+    if interpreter not in ("powershell", "pwsh"):
+        return _first_positional(argv)
+    for index, option in enumerate(argv):
+        option = option.casefold()
+        if option == "-file":
+            return argv[index + 1] if index + 1 < len(argv) else None
+        if option not in _POWERSHELL_SCRIPT_FLAGS:
+            break
+    return None
+
+
+def _first_positional(argv: list[str]) -> str | None:
+    index = 1 if argv and argv[0] == "--" else 0
+    return argv[index] if index < len(argv) else None
 
 
 def command_name(executable: str) -> str:

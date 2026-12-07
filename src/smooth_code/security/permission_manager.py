@@ -12,7 +12,7 @@ from typing import cast
 
 from pydantic import JsonValue
 
-from smooth_code.security.command_guard import check_command, is_version_probe, resolve_command
+from smooth_code.security.command_guard import check_command, is_version_probe, is_workspace_script, resolve_command
 from smooth_code.security.models import Approval, ApprovalRequest, Operation, PermissionMode, ToolAccess
 from smooth_code.security.rules import RuleStore
 from smooth_code.tools.base import ToolInputError
@@ -106,13 +106,14 @@ class PermissionManager:
             if overwrite:
                 operation = Operation.WRITE
 
-        mutating = operation in (Operation.CREATE, Operation.WRITE, Operation.COMMAND)
+        mutating = operation in (Operation.CREATE, Operation.WRITE, Operation.DELETE, Operation.COMMAND)
         if not mutating and external is None:
             return effective, None
         if scope is None or target is None or path_argument is None or access.output_scope:
             raise ToolInputError("permission_undeclared")
 
         program = None
+        local_script = False
         if operation is Operation.COMMAND:
             executable = cast(str, arguments["executable"])
             argv = cast(list[str], arguments["args"])
@@ -120,9 +121,17 @@ class PermissionManager:
             mutating = not is_version_probe(executable, argv)
             if mutating:
                 effective["executable"] = str(program)
+                local_script = (self._mode is PermissionMode.DEFAULT and external is None
+                                and is_workspace_script(executable, program, argv, target, scope.root, scope.file))
         if self._mode is PermissionMode.PLAN and mutating:
             raise ToolInputError("permission_plan_read_only")
-        if self._mode is PermissionMode.TRUST or (external is None and (not mutating or operation is Operation.CREATE)):
+        local_file_change = access.source == "local" and (
+            (operation is Operation.WRITE and tool in ("WriteFile", "EditFile"))
+            or (operation is Operation.DELETE and tool == "DeleteFile")
+        )
+        if self._mode is PermissionMode.TRUST or (
+            external is None and (not mutating or operation is Operation.CREATE or local_file_change or local_script)
+        ):
             return effective, external
         program_before = _program_identity(program) if program is not None else None
         fingerprint = _fingerprint(scope, tool, access, operation, effective,

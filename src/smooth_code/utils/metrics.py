@@ -18,7 +18,7 @@ type Outcome = Literal["started", "succeeded", "failed", "cancelled", "blocked"]
 type Category = Literal["llm", "agent_step", "tool", "context", "output_archive", "memory", "subagent"]
 _PURPOSES = frozenset({"chat", "agent", "tool_output_summary", "context_summary", "memory_update",
                        "team_plan", "team_review", "team_worker"})
-_TOOLS = frozenset({"calculator", "ReadFile", "WriteFile", "EditFile", "ListDirectory", "SearchFiles",
+_TOOLS = frozenset({"calculator", "ReadFile", "WriteFile", "EditFile", "DeleteFile", "ListDirectory", "SearchFiles",
                     "SearchText", "ReadToolOutput", "RunCommand", "ReadArchivedMessage", "SearchMemory", "LoadMCP"})
 
 
@@ -33,7 +33,7 @@ class Metric(BaseModel):
     usage: TokenUsage | None = None
     label: Literal["chat", "agent", "tool_output_summary", "context_summary", "memory_update",
                    "team_plan", "team_review", "team_worker", "calculator", "ReadFile", "WriteFile",
-                   "EditFile", "ListDirectory", "SearchFiles", "SearchText", "ReadToolOutput", "RunCommand",
+                   "EditFile", "DeleteFile", "ListDirectory", "SearchFiles", "SearchText", "ReadToolOutput", "RunCommand",
                    "ReadArchivedMessage", "SearchMemory", "LoadMCP", "mcp", "other"] | None = None
 
 

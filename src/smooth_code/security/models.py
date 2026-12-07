@@ -17,6 +17,7 @@ class Operation(StrEnum):
     REMOTE_READ = "remote_read"
     CREATE = "create"
     WRITE = "write"
+    DELETE = "delete"
     COMMAND = "command"
     TEAM = "team"
 

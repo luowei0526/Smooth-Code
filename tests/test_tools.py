@@ -421,6 +421,8 @@ def test_direct_and_recursive_paths_cannot_follow_external_links(workspace_dir):
     assert invoke(registry, "ReadFile", path="alias/external.txt")["error"] == "path_outside_workspace"
     assert invoke(registry, "SearchFiles", pattern="**/*.txt")["result"]["files"] == []
     assert invoke(registry, "WriteFile", path="alias/new.txt", content="blocked")["error"] == "path_outside_workspace"
+    assert invoke(registry, "DeleteFile", path="alias/external.txt")["error"] == "path_outside_workspace"
+    assert (outside / "external.txt").is_file()
     assert not (outside / "new.txt").exists()
 
 

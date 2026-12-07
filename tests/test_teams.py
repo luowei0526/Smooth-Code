@@ -146,6 +146,7 @@ def test_team_command_permissions(repo, auth, monkeypatch, denied, read_only):
         payload = json.loads(request.content)
         names = {tool["function"]["name"] for tool in payload["tools"]}
         assert ("RunCommand" in names) is not read_only
+        assert ("DeleteFile" in names) is not read_only
         last = payload["messages"][-1]
         if read_only:
             return _response("done")

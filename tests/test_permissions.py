@@ -75,14 +75,17 @@ def test_modes_and_unconditional_command_and_path_denial(local_policy, mode, mon
 
     created = apply(registry, "WriteFile", path="new.txt", content="new")
     overwritten = apply(registry, "WriteFile", path="note.txt", content="replaced", overwrite=True)
+    edited = apply(registry, "EditFile", path="note.txt", old_text="replaced", new_text="edited")
+    deleted = apply(registry, "DeleteFile", path="new.txt")
     if mode is PermissionMode.PLAN:
-        assert created["error"] == overwritten["error"] == "permission_plan_read_only"
+        assert [result["error"] for result in (created, overwritten, edited, deleted)] == [
+            "permission_plan_read_only"
+        ] * 4
         assert not (root / "new.txt").exists()
-    elif mode is PermissionMode.DEFAULT:
-        assert created["ok"] and overwritten["error"] == "permission_confirmation_required"
-        assert apply(registry, "WriteFile", path="note.txt", content="another")["error"] == "already_exists"
     else:
-        assert created["ok"] and overwritten["ok"]
+        assert all(result["ok"] for result in (created, overwritten, edited, deleted))
+        assert deleted["result"] == {"path": "new.txt"} and not (root / "new.txt").exists()
+        assert apply(registry, "WriteFile", path="note.txt", content="another")["error"] == "already_exists"
 
 
 @pytest.mark.parametrize("mode", list(PermissionMode))
@@ -95,6 +98,8 @@ def test_external_operations_follow_permission_modes(local_policy, mode, monkeyp
     note = outside / "note.txt"
     note.write_text("before", encoding="utf-8")
     new = outside / "new.txt"
+    obsolete = outside / "obsolete.txt"
+    obsolete.touch()
     seen, launches = [], []
 
     async def confirm(request):
@@ -109,24 +114,34 @@ def test_external_operations_follow_permission_modes(local_policy, mode, monkeyp
     registry = create_tool_registry(root, rule_store=rules, permission_mode=mode, confirm=confirm)
     assert apply(registry, "ReadFile", path=str(note))["result"]["path"] == note.as_posix()
     assert apply(registry, "RunCommand", executable="python", args=["-V"], cwd=str(outside))["ok"]
+    if mode is PermissionMode.DEFAULT:
+        async def deny(_request):
+            return Approval.DENY
+
+        denied = create_tool_registry(root, rule_store=rules, confirm=deny)
+        assert apply(denied, "DeleteFile", path=str(obsolete))["error"] == "permission_denied"
+        assert obsolete.exists()
     writes = [
         apply(registry, "WriteFile", path=str(new), content="created"),
         apply(registry, "WriteFile", path=str(note), content="after", overwrite=True),
         apply(registry, "EditFile", path=str(note), old_text="after", new_text="edited"),
+        apply(registry, "DeleteFile", path=str(obsolete)),
         apply(registry, "RunCommand", executable="python", args=["-c", "print(1)"], cwd=str(outside)),
     ]
     if mode is PermissionMode.PLAN:
-        assert [item["error"] for item in writes] == ["permission_plan_read_only"] * 4
+        assert [item["error"] for item in writes] == ["permission_plan_read_only"] * 5
         assert not new.exists() and note.read_text(encoding="utf-8") == "before"
+        assert obsolete.exists()
         assert len(launches) == 1
     else:
         assert all(item["ok"] for item in writes)
         assert new.read_text(encoding="utf-8") == "created" and note.read_text(encoding="utf-8") == "edited"
+        assert writes[3]["result"] == {"path": obsolete.as_posix()} and not obsolete.exists()
         assert launches[-1] == (["-c", "print(1)"], outside)
     expected = {
         PermissionMode.PLAN: [Operation.READ, Operation.COMMAND],
         PermissionMode.DEFAULT: [Operation.READ, Operation.COMMAND, Operation.CREATE, Operation.WRITE,
-                                 Operation.WRITE, Operation.COMMAND],
+                                 Operation.WRITE, Operation.DELETE, Operation.COMMAND],
         PermissionMode.TRUST: [],
     }
     assert [item.operation for item in seen] == expected[mode]
@@ -271,6 +286,61 @@ def test_audited_command_runs_in_a_real_process(local_policy):
     assert result["result"]["stdout"].startswith("Python 3.12")
 
 
+@pytest.mark.parametrize(("interpreter", "flags", "filename"), [
+    ("python", ["-X", "utf8"], "check.py"),
+    ("bash", [], "check.sh"),
+    ("node", [], "check.mjs"),
+    ("pwsh", ["-NoProfile", "-File"], "check.ps1"),
+    ("ruby", [], "check.rb"),
+    ("perl", [], "check.pl"),
+    ("php", [], "check.php"),
+])
+def test_workspace_script_bypasses_approval_only_in_default(local_policy, monkeypatch, interpreter, flags, filename):
+    from smooth_code.tools import commands
+
+    root, rules = local_policy
+    bin_dir = root.parent / "bin"
+    bin_dir.mkdir()
+    program = bin_dir / (interpreter + (".exe" if os.name == "nt" else ""))
+    program.touch(mode=0o700)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    scripts = root / "scripts"
+    scripts.mkdir()
+    (scripts / filename).touch()
+    outside_script = root.parent / filename
+    outside_script.touch()
+    launches = []
+
+    async def run(executable, args, cwd, timeout, *, env):
+        launches.append((args, cwd))
+        return {"exit_code": 0}
+
+    monkeypatch.setattr(commands, "_run_process", run)
+    default = create_tool_registry(root, rule_store=rules)
+    args = [*flags, filename, "--example"]
+    assert apply(default, "RunCommand", executable=interpreter, args=args, cwd="scripts")["ok"]
+    assert launches == [(args, scripts)]
+    assert apply(default, "RunCommand", executable=interpreter, args=[*flags, str(outside_script)],
+                 cwd="scripts")["error"] == "permission_confirmation_required"
+    assert apply(default, "RunCommand", executable=interpreter, args=[*flags, str(scripts / filename)],
+                 cwd=str(root.parent))["error"] == "permission_confirmation_required"
+    assert apply(default, "RunCommand", executable=interpreter, args=[*flags, f"missing{Path(filename).suffix}"],
+                 cwd="scripts")["error"] == "permission_confirmation_required"
+    planned = create_tool_registry(root, rule_store=rules, permission_mode=PermissionMode.PLAN)
+    assert apply(planned, "RunCommand", executable=interpreter, args=args, cwd="scripts")["error"] == "permission_plan_read_only"
+    denied = create_tool_registry(root, rule_store=rules, command_denylist=(interpreter,))
+    assert apply(denied, "RunCommand", executable=interpreter, args=args, cwd="scripts")["error"] == "command_blocked"
+    assert launches == [(args, scripts)]
+
+
+def test_workspace_python_script_runs_without_confirmation(local_policy):
+    root, rules = local_policy
+    (root / "attention.py").write_text("print('script executed')\n", encoding="utf-8")
+    registry = create_tool_registry(root, rule_store=rules)
+    result = apply(registry, "RunCommand", executable="python", args=["-X", "utf8", "attention.py"])
+    assert result["ok"] and result["result"]["stdout"].splitlines() == ["script executed"]
+
+
 def test_ordinary_commands_follow_modes_and_exact_approval(local_policy, monkeypatch):
     root, rules = local_policy
     subdir = root / "tests"
@@ -349,7 +419,7 @@ def test_command_resolution_checks_real_name_and_skips_implicit_workdir(local_po
 
 def test_permanent_rule_matches_only_exact_arguments_and_workspace(local_policy):
     root, rules = local_policy
-    target = root / "note.txt"
+    target = root.parent / "note.txt"
     target.write_bytes(b"before")
     seen = []
 
@@ -358,7 +428,7 @@ def test_permanent_rule_matches_only_exact_arguments_and_workspace(local_policy)
         return Approval.ALWAYS
 
     registry = create_tool_registry(root, rule_store=rules, confirm=approve)
-    args = {"path": "note.txt", "content": "approved", "overwrite": True}
+    args = {"path": str(target), "content": "approved", "overwrite": True}
     assert apply(registry, "WriteFile", **args)["ok"]
     assert seen[0].target == target and seen[0].arguments["content"] == "approved"
     assert seen[0].operation is Operation.WRITE
@@ -367,11 +437,11 @@ def test_permanent_rule_matches_only_exact_arguments_and_workspace(local_policy)
     assert len(rows) == 1 and len(rows[0][0]) == 64
 
     registry = create_tool_registry(root, rule_store=RuleStore(rules.directory))
-    assert apply(registry, "WriteFile", **(args | {"path": str(target)}))["ok"]
-    for changed in ({"content": "changed"}, {"path": "another.txt"}):
+    assert apply(registry, "WriteFile", **(args | {"path": target.as_posix()}))["ok"]
+    for changed in ({"content": "changed"}, {"path": str(target.with_name("another.txt"))}):
         assert apply(registry, "WriteFile", **(args | changed))["error"] == "permission_confirmation_required"
     assert apply(registry, "ReadFile", path="protected-rules/rules.sqlite3")["error"] == "excluded_path"
-    assert apply(registry, "ListDirectory")["result"]["entries"] == [{"name": "note.txt", "type": "file"}]
+    assert apply(registry, "ListDirectory")["result"]["entries"] == []
     other = root / "other-workspace"
     other.mkdir()
     registry = create_tool_registry(other, rule_store=rules)
@@ -383,23 +453,26 @@ def test_permanent_rule_matches_only_exact_arguments_and_workspace(local_policy)
 @pytest.mark.parametrize("decision", [Approval.ONCE, Approval.DENY])
 def test_one_time_and_denied_decisions_are_not_persisted(local_policy, decision):
     root, rules = local_policy
-    (root / "note.txt").write_bytes(b"before")
+    target = root.parent / "note.txt"
+    target.write_bytes(b"before")
 
     async def respond(_request):
         return decision
 
     approved = create_tool_registry(root, rule_store=rules, confirm=respond)
-    result = apply(approved, "EditFile", path="note.txt", old_text="before", new_text="after")
+    result = apply(approved, "EditFile", path=str(target), old_text="before", new_text="after")
     assert result["ok"] is (decision is Approval.ONCE)
-    assert (root / "note.txt").read_bytes() == (b"after" if decision is Approval.ONCE else b"before")
+    assert target.read_bytes() == (b"after" if decision is Approval.ONCE else b"before")
     assert not rules.directory.exists()
     unapproved = create_tool_registry(root, rule_store=rules)
-    assert apply(unapproved, "EditFile", path="note.txt", old_text="after", new_text="again")["error"] == "permission_confirmation_required"
+    assert apply(unapproved, "EditFile", path=str(target), old_text="after", new_text="again")["error"] == (
+        "permission_confirmation_required"
+    )
 
 
 def test_changed_target_and_failed_rule_save_stop_execution(local_policy, monkeypatch):
     root, rules = local_policy
-    target = root / "note.txt"
+    target = root.parent / "note.txt"
     target.write_bytes(b"before")
 
     async def modify(_request):
@@ -407,7 +480,7 @@ def test_changed_target_and_failed_rule_save_stop_execution(local_policy, monkey
         return Approval.ALWAYS
 
     registry = create_tool_registry(root, rule_store=rules, confirm=modify)
-    result = apply(registry, "WriteFile", path=target.name, overwrite=True, content="tool change")
+    result = apply(registry, "WriteFile", path=str(target), overwrite=True, content="tool change")
     assert result["error"] == "permission_target_changed"
     assert target.read_bytes() == b"concurrent change"
     assert not rules.directory.exists()
@@ -420,7 +493,7 @@ def test_changed_target_and_failed_rule_save_stop_execution(local_policy, monkey
 
     monkeypatch.setattr(rules, "remember", fail)
     registry = create_tool_registry(root, rule_store=rules, confirm=always)
-    result = apply(registry, "WriteFile", path=target.name, overwrite=True, content="tool change")
+    result = apply(registry, "WriteFile", path=str(target), overwrite=True, content="tool change")
     assert result["error"] == "permission_rule_unavailable"
     assert target.read_bytes() == b"concurrent change"
 
@@ -436,8 +509,20 @@ def test_external_hardlink_is_blocked_in_trust_mode(local_policy):
     registry = create_tool_registry(root, rule_store=rules, permission_mode=PermissionMode.TRUST)
     assert apply(registry, "ReadFile", path="alias.txt")["error"] == "path_link_blocked"
     assert apply(registry, "WriteFile", path="alias.txt", overwrite=True, content="new")["error"] == "path_link_blocked"
+    assert apply(registry, "DeleteFile", path="alias.txt")["error"] == "path_link_blocked"
     assert apply(registry, "ReadFile", path=str(outside))["error"] == "path_link_blocked"
     assert outside.read_bytes() == b"outside"
+
+
+def test_delete_requires_an_existing_regular_unprotected_file(local_policy):
+    root, rules = local_policy
+    (root / "directory").mkdir()
+    (root / "auth.json").write_bytes(b"protected")
+    registry = create_tool_registry(root, rule_store=rules)
+    assert apply(registry, "DeleteFile", path="directory")["error"] == "not_file"
+    assert apply(registry, "DeleteFile", path="missing.txt")["error"] == "not_found"
+    assert apply(registry, "DeleteFile", path="auth.json")["error"] == "excluded_path"
+    assert (root / "directory").is_dir() and (root / "auth.json").read_bytes() == b"protected"
 
 
 def test_mock_mcp_scope_and_undeclared_plugins(local_policy):
@@ -492,10 +577,9 @@ def test_confirmation_without_terminal_denies_without_prompt(monkeypatch):
     assert sink.getvalue() == ""
 
 
-@pytest.mark.parametrize("outside", [False, True])
-def test_cancelled_approval_does_not_execute_or_persist(local_policy, outside):
+def test_cancelled_approval_does_not_execute_or_persist(local_policy):
     root, rules = local_policy
-    target = (root.parent if outside else root) / "note.txt"
+    target = root.parent / "note.txt"
     target.write_bytes(b"before")
 
     async def run():
