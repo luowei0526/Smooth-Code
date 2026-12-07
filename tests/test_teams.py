@@ -13,6 +13,7 @@ from typer.testing import CliRunner
 
 from smooth_code import cli
 from smooth_code.config import MemorySettings, Settings
+from smooth_code.llm.base import FunctionCall, ToolCall
 from smooth_code.llm.deepseek import AsyncDeepSeekClient
 from smooth_code.teams import actors as actor_module
 from smooth_code.teams import cli as team_cli
@@ -23,6 +24,7 @@ from smooth_code.teams.process import run_process
 from smooth_code.teams.runner import TeamRun, TestCommand
 from smooth_code.teams.store import TeamStore
 from smooth_code.security.models import PermissionMode
+from smooth_code.tools.registry import ToolRegistry
 from smooth_code.utils.exceptions import TeamError
 
 
@@ -83,6 +85,47 @@ def _mock(monkeypatch, auth, answer, *, settings=None):
 def _run(repo, script="pass"):
     return CliRunner().invoke(cli.app, ["team", "run", "build the project", "--workspace", str(repo),
                                        "--test-command-json", _command(script)])
+
+
+async def _dispatch(registry, name, **arguments):
+    call = ToolCall(id=name, function=FunctionCall(name=name, arguments=json.dumps(arguments)))
+    return json.loads((await registry.dispatch(call)).content)
+
+
+def test_team_tools_preserve_errors_in_tool_results(repo):
+    (repo / "untracked-report.md").write_text("Existing report", encoding="utf-8")
+    teams = interactive.InteractiveTeams(repo, repo, lambda _: None)
+    registry = ToolRegistry(teams.tools("test-session", PermissionMode.DEFAULT, automated=False))
+
+    async def run():
+        assert await _dispatch(registry, "ProposeTeam", task="Analyze the chapters") == {
+            "ok": False, "error": "team_proposal_failed", "result": "源工作区含未提交改动，已停止创建团队。",
+        }
+        assert await _dispatch(registry, "TeamStatus", team_id="default") == {
+            "ok": False, "error": "team_status_unavailable", "result": "团队 ID 无效。",
+        }
+        assert await _dispatch(registry, "SendTeamMessage", team_id="default", recipient="agent_1", text="hello") == {
+            "ok": False, "error": "team_message_rejected", "result": "团队 ID 无效。",
+        }
+
+    asyncio.run(run())
+    assert not (repo.parent / ".smooth-code-worktrees").exists()
+
+
+def test_team_proposal_requests_missing_test_command(repo, auth, monkeypatch):
+    def answer(purpose, _request):
+        assert purpose == "team_plan"
+        return _response(json.dumps({"plan": _plan(()), "test_command": None}))
+
+    _mock(monkeypatch, auth, answer)
+    actors = actor_module.Actors(auth, Settings(), team_cli.TokenCounter(None), ())
+    teams = interactive.InteractiveTeams(repo, repo, lambda _: None)
+    monkeypatch.setattr(teams, "_actors", lambda: actors)
+    registry = ToolRegistry(teams.tools("test-session", PermissionMode.DEFAULT, automated=False))
+    assert asyncio.run(_dispatch(registry, "ProposeTeam", task="Analyze the chapters")) == {
+        "ok": False, "error": "team_test_command_needed", "result": "请用户提供测试程序和参数。",
+    }
+    assert not (repo.parent / ".smooth-code-worktrees").exists()
 
 
 @pytest.mark.parametrize("deps", [[("task_002",), ("task_001",)], [("task_099",)], [("task_001",)], [(), ("task_001",) * 2]])

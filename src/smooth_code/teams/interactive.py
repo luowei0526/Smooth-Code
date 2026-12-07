@@ -109,7 +109,7 @@ class InteractiveTeams:
                     evidence[name] = actors.safe(text[:2500])
             suggestion = await actors.propose(args.task, inventory[:150], evidence)
             if suggestion.test_command is None:
-                raise ToolInputError("team_test_command_needed", "请用户提供测试程序和参数。")
+                raise ToolInputError("team_test_command_needed", result="请用户提供测试程序和参数。")
             plan, argv = suggestion.plan, suggestion.test_command
         else:
             plan = await actors.plan(args.task, inventory[:150])
@@ -135,7 +135,7 @@ class InteractiveTeams:
             try:
                 return await self.propose(session_id, mode, args)
             except SmoothCodeError as error:
-                raise ToolInputError("team_proposal_failed", str(error)) from None
+                raise ToolInputError("team_proposal_failed", result=str(error)) from None
 
         async def status(args: TeamArguments):
             try:
@@ -147,7 +147,7 @@ class InteractiveTeams:
                 }, "integration_branch": state.integration_branch, "integration_commit": state.integration_commit,
                     "test_exit_code": state.test_exit_code, "reason": state.reason}
             except TeamError as error:
-                raise ToolInputError("team_status_unavailable", str(error)) from None
+                raise ToolInputError("team_status_unavailable", result=str(error)) from None
 
         async def send(args: SendArguments):
             try:
@@ -169,7 +169,7 @@ class InteractiveTeams:
                         run.send("lead", args.recipient, args.text, schedule=False)
                     self._launch(run, run.reply_pending)
             except SmoothCodeError as error:
-                raise ToolInputError("team_message_rejected", str(error)) from None
+                raise ToolInputError("team_message_rejected", result=str(error)) from None
             return {"delivered": True}
 
         tools = [make_tool("TeamStatus", "查询当前会话所属团队及已确认的分工。", TeamArguments, status,

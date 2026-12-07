@@ -302,7 +302,7 @@ class TeamRun:
             try:
                 self.send(member, args.recipient, args.text)
             except TeamError as error:
-                raise ToolInputError("team_message_rejected", str(error)) from None
+                raise ToolInputError("team_message_rejected", result=str(error)) from None
             return {"delivered": True}
 
         def save_session(identifier: str) -> None:
