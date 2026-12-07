@@ -29,18 +29,18 @@ class GitReadTools:
         self.workspace = workspace
 
     def tools(self) -> tuple[Tool, Tool]:
-        access = ToolAccess(Operation.READ, "path", parallel_safe=True)
+        access = ToolAccess(Operation.READ, "path", parallel_safe=True, allow_external_path=True)
         return (
-            make_tool("GitStatus", "Inspect local staged, unstaged and untracked changes in the workspace.",
+            make_tool("GitStatus", "Inspect local staged, unstaged and untracked changes at the selected path.",
                       GitPath, self.status, access=access),
-            make_tool("GitDiff", "Inspect local workspace diffs. Use scope staged to inspect the index.",
+            make_tool("GitDiff", "Inspect local diffs at the selected path. Use scope staged to inspect the index.",
                       GitDiffArguments, self.diff, access=access),
         )
 
     async def _repo(self, path: str) -> tuple[Path, Path, str]:
         target = self.workspace.path(path)
         cwd = target if target.is_dir() else target.parent
-        while not cwd.is_dir() and cwd != self.workspace.root:
+        while not cwd.is_dir() and cwd != self.workspace.root and cwd.parent != cwd:
             cwd = cwd.parent
         try:
             git = resolve_command("git", [], cwd, frozenset())
@@ -70,7 +70,7 @@ class GitReadTools:
             code, name = item[:2], item[3:]
             if len(item) < 4 or item[2:3] != b" " or not self._visible(root, name):
                 continue
-            path = self.workspace.relative(root / os.fsdecode(name))
+            path = self.workspace.display_path(root / os.fsdecode(name))
             if code == b"??":
                 untracked.append(path)
             else:

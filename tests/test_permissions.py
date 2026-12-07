@@ -24,7 +24,7 @@ from smooth_code.tools.registry import ToolRegistry
 @pytest.fixture
 def local_policy():
     with TemporaryDirectory(prefix="smooth-code-permissions-") as directory:
-        root = Path(directory) / "workspace"
+        root = Path(directory).resolve() / "workspace"
         root.mkdir()
         rules = RuleStore(root / "protected-rules")
         yield root, rules
@@ -60,7 +60,6 @@ def test_modes_and_unconditional_command_and_path_denial(local_policy, mode, mon
                                     command_denylist=settings.permissions.command_denylist)
     assert apply(registry, "ReadFile", path=str(root / "note.txt"))["result"]["content"] == "before"
     assert apply(registry, "ReadFile", path="../outside.txt")["error"] == "invalid_path"
-    assert apply(registry, "ReadFile", path=str(root.parent / "outside.txt"))["error"] == "path_outside_workspace"
     assert apply(registry, "ReadFile", path="auth.json")["error"] == "excluded_path"
     for name in ("Shutdown.EXE", "mkfs.ext4", "blockedtool", "./BlockedTool.exe"):
         assert apply(registry, "RunCommand", executable=name) == {
@@ -84,6 +83,135 @@ def test_modes_and_unconditional_command_and_path_denial(local_policy, mode, mon
         assert apply(registry, "WriteFile", path="note.txt", content="another")["error"] == "already_exists"
     else:
         assert created["ok"] and overwritten["ok"]
+
+
+@pytest.mark.parametrize("mode", list(PermissionMode))
+def test_external_operations_follow_permission_modes(local_policy, mode, monkeypatch):
+    from smooth_code.tools import commands
+
+    root, rules = local_policy
+    outside = root.parent / "outside"
+    outside.mkdir()
+    note = outside / "note.txt"
+    note.write_text("before", encoding="utf-8")
+    new = outside / "new.txt"
+    seen, launches = [], []
+
+    async def confirm(request):
+        seen.append(request)
+        return Approval.ONCE
+
+    async def fake_run(executable, args, cwd, timeout, *, env):
+        launches.append((args, cwd))
+        return {"exit_code": 0}
+
+    monkeypatch.setattr(commands, "_run_process", fake_run)
+    registry = create_tool_registry(root, rule_store=rules, permission_mode=mode, confirm=confirm)
+    assert apply(registry, "ReadFile", path=str(note))["result"]["path"] == note.as_posix()
+    assert apply(registry, "RunCommand", executable="python", args=["-V"], cwd=str(outside))["ok"]
+    writes = [
+        apply(registry, "WriteFile", path=str(new), content="created"),
+        apply(registry, "WriteFile", path=str(note), content="after", overwrite=True),
+        apply(registry, "EditFile", path=str(note), old_text="after", new_text="edited"),
+        apply(registry, "RunCommand", executable="python", args=["-c", "print(1)"], cwd=str(outside)),
+    ]
+    if mode is PermissionMode.PLAN:
+        assert [item["error"] for item in writes] == ["permission_plan_read_only"] * 4
+        assert not new.exists() and note.read_text(encoding="utf-8") == "before"
+        assert len(launches) == 1
+    else:
+        assert all(item["ok"] for item in writes)
+        assert new.read_text(encoding="utf-8") == "created" and note.read_text(encoding="utf-8") == "edited"
+        assert launches[-1] == (["-c", "print(1)"], outside)
+    expected = {
+        PermissionMode.PLAN: [Operation.READ, Operation.COMMAND],
+        PermissionMode.DEFAULT: [Operation.READ, Operation.COMMAND, Operation.CREATE, Operation.WRITE,
+                                 Operation.WRITE, Operation.COMMAND],
+        PermissionMode.TRUST: [],
+    }
+    assert [item.operation for item in seen] == expected[mode]
+    assert all(item.outside_workspace for item in seen)
+    assert apply(registry, "ReadFile", path=str(outside / "auth.json"))["error"] == "excluded_path"
+    blocked = apply(registry, "RunCommand", executable="rm", args=["-rf", str(root.parent)], cwd=str(outside))
+    assert blocked["error"] == "command_blocked"
+
+
+def test_external_permanent_approval_is_exact_and_serialized(local_policy):
+    root, rules = local_policy
+    target = root.parent / "external.txt"
+    target.write_text("outside", encoding="utf-8")
+    seen = []
+
+    async def run():
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def confirm(request):
+            seen.append(request)
+            entered.set()
+            await release.wait()
+            return Approval.ALWAYS
+
+        registry = create_tool_registry(root, rule_store=rules, confirm=confirm)
+        first = asyncio.create_task(invoke(registry, "ReadFile", path=str(target)))
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        second = asyncio.create_task(invoke(registry, "ReadFile", path=str(target)))
+        await asyncio.sleep(0)
+        assert len(seen) == 1
+        release.set()
+        assert all(item["ok"] for item in await asyncio.gather(first, second))
+
+    asyncio.run(run())
+    assert len(seen) == 1
+    registry = create_tool_registry(root, rule_store=RuleStore(rules.directory), permission_mode=PermissionMode.PLAN)
+    assert apply(registry, "ReadFile", path=str(target))["ok"]
+    assert apply(registry, "ReadFile", path=str(target), start_line=2)["error"] == "permission_confirmation_required"
+    assert apply(registry, "SearchText", path=str(target), query="outside")["error"] == "permission_confirmation_required"
+    other = root / "other"
+    other.mkdir()
+    registry = create_tool_registry(other, rule_store=rules)
+    assert apply(registry, "ReadFile", path=str(target))["error"] == "permission_confirmation_required"
+
+
+def test_external_denial_and_changed_parent_stop_execution(local_policy):
+    root, rules = local_policy
+    outside = root.parent / "outside"
+    outside.mkdir()
+    target = outside / "new.txt"
+    arguments = {"path": str(target), "content": "created"}
+
+    async def deny(_request):
+        return Approval.DENY
+
+    async def move_parent(_request):
+        outside.rename(outside.with_name("moved"))
+        outside.mkdir()
+        return Approval.ALWAYS
+
+    for confirm, error in ((deny, "permission_denied"), (move_parent, "permission_target_changed")):
+        registry = create_tool_registry(root, rule_store=rules, confirm=confirm)
+        assert apply(registry, "WriteFile", **arguments)["error"] == error
+        assert not target.exists() and not rules.directory.exists()
+
+    registry = create_tool_registry(root, rule_store=rules, permission_mode=PermissionMode.TRUST,
+                                    allow_external_paths=False)
+    assert apply(registry, "ReadFile", path=str(target))["error"] == "path_outside_workspace"
+
+
+def test_external_file_grant_does_not_become_a_directory_grant(local_policy):
+    root, rules = local_policy
+    target = root.parent / "external"
+    target.write_text("needle", encoding="utf-8")
+    arguments = {"path": str(target), "query": "needle"}
+
+    async def confirm(_request):
+        return Approval.ALWAYS
+
+    registry = create_tool_registry(root, rule_store=rules, confirm=confirm)
+    assert apply(registry, "SearchText", **arguments)["ok"]
+    target.unlink()
+    target.mkdir()
+    registry = create_tool_registry(root, rule_store=rules)
+    assert apply(registry, "SearchText", **arguments)["error"] == "permission_confirmation_required"
 
 
 def test_audited_command_runs_in_a_real_process(local_policy):
@@ -260,6 +388,7 @@ def test_external_hardlink_is_blocked_in_trust_mode(local_policy):
     registry = create_tool_registry(root, rule_store=rules, permission_mode=PermissionMode.TRUST)
     assert apply(registry, "ReadFile", path="alias.txt")["error"] == "path_link_blocked"
     assert apply(registry, "WriteFile", path="alias.txt", overwrite=True, content="new")["error"] == "path_link_blocked"
+    assert apply(registry, "ReadFile", path=str(outside))["error"] == "path_link_blocked"
     assert outside.read_bytes() == b"outside"
 
 
@@ -284,6 +413,7 @@ def test_mock_mcp_scope_and_undeclared_plugins(local_policy):
     registry.register(mock("unknown_mcp", None))
     assert apply(registry, "mcp_read", path="readme.txt")["result"] == "readable"
     assert apply(registry, "mcp_read", path="../outside.txt")["error"] == "invalid_path"
+    assert apply(registry, "mcp_read", path=str(root.parent / "outside.txt"))["error"] == "path_outside_workspace"
     assert apply(registry, "mcp_write", path="readme.txt")["error"] == "permission_plan_read_only"
     assert apply(registry, "unknown_mcp", path="readme.txt")["error"] == "permission_undeclared"
     assert performed == [{"path": str(root / "readme.txt")}]
@@ -298,11 +428,11 @@ def test_terminal_confirmation_expands_and_sanitizes_preview():
         return next(choices)
 
     request = ApprovalRequest("EditFile", "mcp:\x1bsource", Operation.WRITE, Path("note.txt"),
-                              {"new_text": "X" * 1500 + "hidden-token\x1b"})
+                              {"new_text": "X" * 1500 + "hidden-token\x1b"}, outside_workspace=True)
     confirm = TerminalConfirmation(Console(file=sink, width=160), secret="hidden-token", read=read)
     assert asyncio.run(confirm(request)) is Approval.ALWAYS
     output = sink.getvalue()
-    assert "查看完整参数" in output and "已隐藏" in output
+    assert "查看完整参数" in output and "已隐藏" in output and "工作区外路径" in output
     assert "hidden-token" not in output and "\x1b" not in output
 
 
@@ -314,9 +444,11 @@ def test_confirmation_without_terminal_denies_without_prompt(monkeypatch):
     assert sink.getvalue() == ""
 
 
-def test_cancelled_approval_does_not_execute_or_persist(local_policy):
+@pytest.mark.parametrize("outside", [False, True])
+def test_cancelled_approval_does_not_execute_or_persist(local_policy, outside):
     root, rules = local_policy
-    (root / "note.txt").write_bytes(b"before")
+    target = (root.parent if outside else root) / "note.txt"
+    target.write_bytes(b"before")
 
     async def run():
         waiting = asyncio.Event()
@@ -326,7 +458,7 @@ def test_cancelled_approval_does_not_execute_or_persist(local_policy):
             await asyncio.Future()
 
         registry = create_tool_registry(root, rule_store=rules, confirm=block)
-        task = asyncio.create_task(invoke(registry, "EditFile", path="note.txt", old_text="before", new_text="after"))
+        task = asyncio.create_task(invoke(registry, "EditFile", path=str(target), old_text="before", new_text="after"))
         await asyncio.wait_for(waiting.wait(), timeout=2)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -334,4 +466,4 @@ def test_cancelled_approval_does_not_execute_or_persist(local_policy):
 
     asyncio.run(run())
     assert not rules.directory.exists()
-    assert (root / "note.txt").read_bytes() == b"before"
+    assert target.read_bytes() == b"before"

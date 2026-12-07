@@ -1,8 +1,10 @@
+import asyncio
 import hashlib
 import json
 import os
 import sqlite3
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractContextManager, nullcontext
 from copy import deepcopy
 from pathlib import Path
 from typing import cast
@@ -13,7 +15,7 @@ from smooth_code.security.command_guard import check_command, is_version_probe, 
 from smooth_code.security.models import Approval, ApprovalRequest, Operation, PermissionMode, ToolAccess
 from smooth_code.security.rules import RuleStore
 from smooth_code.tools.base import ToolInputError
-from smooth_code.tools.workspace import Workspace
+from smooth_code.tools.workspace import ExternalAccess, Workspace
 
 type Confirmer = Callable[[ApprovalRequest], Awaitable[Approval]]
 
@@ -28,6 +30,7 @@ class PermissionManager:
         rules: RuleStore | None = None,
         confirm: Confirmer | None = None,
         command_denylist: frozenset[str] = frozenset(),
+        allow_external_paths: bool = False,
     ) -> None:
         self._workspace = workspace
         self._output_workspace = output_workspace
@@ -35,10 +38,18 @@ class PermissionManager:
         self._rules = rules
         self._confirm = confirm
         self._command_denylist = command_denylist
+        self._allow_external_paths = allow_external_paths
+        self._approval_lock = asyncio.Lock()
+
+    def execution_scope(self, external: ExternalAccess | None) -> AbstractContextManager[None]:
+        if external is None:
+            return nullcontext()
+        assert self._workspace is not None
+        return self._workspace.access_external(external)
 
     async def authorize(
         self, tool: str, access: ToolAccess | None, arguments: dict[str, JsonValue],
-    ) -> dict[str, JsonValue]:
+    ) -> tuple[dict[str, JsonValue], ExternalAccess | None]:
         if access is None or not isinstance(access.operation, Operation):
             raise ToolInputError("permission_undeclared")
 
@@ -47,7 +58,7 @@ class PermissionManager:
             if (access.source != "local" or access.path_argument is not None or access.output_scope
                     or tool not in ("ProposeTeam", "SendTeamMessage")):
                 raise ToolInputError("permission_undeclared")
-            return arguments.copy()
+            return arguments.copy(), None
         if operation is Operation.REMOTE_READ and (
             not access.source.startswith("mcp:") or access.path_argument is not None or access.output_scope
         ):
@@ -62,14 +73,20 @@ class PermissionManager:
         scope = self._output_workspace if access.output_scope else self._workspace
         path_argument = access.path_argument
         target = None
+        external = None
         if path_argument is not None:
             if scope is None:
                 raise ToolInputError("output_unavailable" if access.output_scope else "workspace_unavailable")
             value = arguments.get(path_argument)
             if not isinstance(value, str):
                 raise ToolInputError("invalid_path")
-            target = scope.directory(value) if operation is Operation.COMMAND else scope.path(value)
+            allow_external = (self._allow_external_paths and access.allow_external_path
+                              and access.source == "local" and not access.output_scope)
+            resolve_target = scope.directory if operation is Operation.COMMAND else scope.path
+            target = resolve_target(value, allow_external=allow_external)
             effective[path_argument] = str(target)
+            if not target.is_relative_to(scope.root):
+                external = ExternalAccess(target, operation is Operation.READ and target.is_dir())
         elif operation not in (Operation.PURE, Operation.REMOTE_READ) or access.output_scope:
             raise ToolInputError("permission_undeclared")
 
@@ -80,8 +97,9 @@ class PermissionManager:
             if overwrite:
                 operation = Operation.WRITE
 
-        if operation not in (Operation.CREATE, Operation.WRITE, Operation.COMMAND):
-            return effective
+        mutating = operation in (Operation.CREATE, Operation.WRITE, Operation.COMMAND)
+        if not mutating and external is None:
+            return effective, None
         if scope is None or target is None or path_argument is None or access.output_scope:
             raise ToolInputError("permission_undeclared")
 
@@ -90,52 +108,69 @@ class PermissionManager:
             executable = cast(str, arguments["executable"])
             argv = cast(list[str], arguments["args"])
             program = resolve_command(executable, argv, target, self._command_denylist, workspace=scope.root)
-            if is_version_probe(executable, argv):
-                return effective
-            effective["executable"] = str(program)
-        if self._mode is PermissionMode.PLAN:
+            mutating = not is_version_probe(executable, argv)
+            if mutating:
+                effective["executable"] = str(program)
+        if self._mode is PermissionMode.PLAN and mutating:
             raise ToolInputError("permission_plan_read_only")
-        if self._mode is PermissionMode.TRUST or operation is Operation.CREATE:
-            return effective
+        if self._mode is PermissionMode.TRUST or (external is None and (not mutating or operation is Operation.CREATE)):
+            return effective, external
         program_before = _program_identity(program) if program is not None else None
         fingerprint = _fingerprint(scope, tool, access, operation, effective,
-                                   program=program_before[0] if program_before is not None else None)
+                                   program=program_before[0] if program_before is not None else None,
+                                   external=external)
         if self._rules is not None and self._rules.contains(fingerprint):
-            return effective
+            return effective, external
 
         if self._confirm is None:
             raise ToolInputError("permission_confirmation_required")
         before = scope.snapshot(target)
-        decision = await self._confirm(ApprovalRequest(tool, access.source, operation, target, deepcopy(effective)))
-        if decision not in (Approval.ONCE, Approval.ALWAYS):
-            raise ToolInputError("permission_denied")
-        if scope.path(value) != target or scope.snapshot(target) != before:
-            raise ToolInputError("permission_target_changed")
-        if program is not None and _program_identity(program) != program_before:
-            raise ToolInputError("permission_target_changed")
-        if decision is Approval.ALWAYS:
-            if self._rules is None:
-                raise ToolInputError("permission_rule_unavailable")
+
+        def check_unchanged() -> None:
             try:
-                self._rules.remember(fingerprint)
-            except (OSError, sqlite3.Error):
-                raise ToolInputError("permission_rule_unavailable") from None
-        return effective
+                same_target = resolve_target(value, allow_external=allow_external) == target
+                same_target = same_target and scope.snapshot(target) == before
+            except (OSError, ToolInputError):
+                same_target = False
+            if not same_target or (program is not None and _program_identity(program) != program_before):
+                raise ToolInputError("permission_target_changed")
+
+        async with self._approval_lock:
+            check_unchanged()
+            if self._rules is not None and self._rules.contains(fingerprint):
+                return effective, external
+            decision = await self._confirm(ApprovalRequest(
+                tool, access.source, operation, target, deepcopy(effective), outside_workspace=external is not None,
+            ))
+            if decision not in (Approval.ONCE, Approval.ALWAYS):
+                raise ToolInputError("permission_denied")
+            check_unchanged()
+            if decision is Approval.ALWAYS:
+                if self._rules is None:
+                    raise ToolInputError("permission_rule_unavailable")
+                try:
+                    self._rules.remember(fingerprint)
+                except (OSError, sqlite3.Error):
+                    raise ToolInputError("permission_rule_unavailable") from None
+        return effective, external
 
 
 def _fingerprint(
     scope: Workspace, tool: str, access: ToolAccess, operation: Operation, arguments: dict[str, JsonValue],
-    *, program: Path | None = None,
+    *, program: Path | None = None, external: ExternalAccess | None = None,
 ) -> str:
     canonical = arguments.copy()
     if access.path_argument is not None:
         canonical[access.path_argument] = os.path.normcase(str(canonical[access.path_argument]))
     if operation is Operation.COMMAND:
         canonical["executable"] = os.path.normcase(str(canonical["executable"]))
-        canonical.pop("timeout_seconds", None)
+        if external is None:
+            canonical.pop("timeout_seconds", None)
         assert program is not None
         canonical["resolved_executable"] = os.path.normcase(str(program))
-    data = [1, os.path.normcase(str(scope.root)), access.source, tool, operation, canonical]
+    data = [2 if external is not None else 1, os.path.normcase(str(scope.root)), access.source, tool, operation, canonical]
+    if external is not None:
+        data.append(external.descendants)
     return hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode("ascii")).hexdigest()
 
 

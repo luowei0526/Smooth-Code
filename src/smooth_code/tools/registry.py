@@ -78,13 +78,14 @@ class ToolRegistry:
                 content = _failure("tool_validation_failed")
             else:
                 try:
-                    effective = await self._permissions.authorize(entry.tool.name, entry.tool.access, arguments)
+                    effective, external = await self._permissions.authorize(entry.tool.name, entry.tool.access, arguments)
                 except ToolInputError as error:
                     content = _failure(error.code, error.result)
                 except Exception:
                     content = _failure("tool_execution_failed")
                 else:
-                    content = await _execute(entry, call, effective, before_execute)
+                    with self._permissions.execution_scope(external):
+                        content = await _execute(entry, call, effective, before_execute)
         return ToolMessage(content=content, tool_call_id=call.id)
 
 

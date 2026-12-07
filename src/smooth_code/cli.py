@@ -256,7 +256,7 @@ async def _agent(
                 workspace, permission_mode=mode, confirm=TerminalConfirmation(stderr, secret=secret),
                 output_directory=output_directory, session_output=journal is not None,
                 command_denylist=settings.permissions.command_denylist,
-                secrets=(secret, *mcp_secrets),
+                secrets=(secret, *mcp_secrets), allow_external_paths=not automated,
             )
             skills = SkillCatalog()
             for tool in skills.tools():

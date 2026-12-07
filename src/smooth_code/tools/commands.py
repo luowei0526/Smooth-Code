@@ -52,9 +52,9 @@ def command_tool(workspace: Workspace, *, denylist: frozenset[str] = frozenset()
         return await _run_process(str(executable), args.args, cwd, args.timeout_seconds, env=env, **options)
 
     return make_tool(
-        "RunCommand", "Run one local program with explicit arguments in the workspace, subject to permissions. "
+        "RunCommand", "Run one local program with explicit arguments. The working directory is subject to permissions. "
         "Pass the program and each argument separately. No shell parsing, pipelines or redirection.",
-        CommandArguments, run, access=ToolAccess(Operation.COMMAND, "cwd"),
+        CommandArguments, run, access=ToolAccess(Operation.COMMAND, "cwd", allow_external_path=True),
     )
 
 

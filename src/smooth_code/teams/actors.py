@@ -144,7 +144,7 @@ class Actors:
             registry = create_tool_registry(
                 path, permission_mode=mode, output_directory=journal.output_directory, session_output=True,
                 command_denylist=self._settings.permissions.command_denylist,
-                secrets=(self._key, *self._other_secrets),
+                secrets=(self._key, *self._other_secrets), allow_external_paths=False,
             )
             for tool in tools:
                 registry.register(tool)

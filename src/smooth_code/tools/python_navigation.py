@@ -35,13 +35,13 @@ class PythonNavigation:
         self.workspace = workspace
 
     def tools(self) -> tuple[Tool, Tool, Tool]:
-        access = ToolAccess(Operation.READ, "path")
+        access = ToolAccess(Operation.READ, "path", allow_external_path=True)
         return (
             make_tool("FindDefinition", "Find Python definitions at a one-based line and column.",
                       PythonPosition, self.definition, access=access),
             make_tool("FindReferences", "Find Python references at a one-based line and column.",
                       PythonPosition, self.references, access=access),
-            make_tool("GetDiagnostics", "Report Python syntax diagnostics for one workspace file.",
+            make_tool("GetDiagnostics", "Report Python syntax diagnostics for one local file.",
                       PythonFile, self.diagnostics, access=access),
         )
 
@@ -58,11 +58,12 @@ class PythonNavigation:
         source = self.workspace.file(args.path)
         if source.suffix not in _PYTHON_EXTENSIONS:
             raise ToolInputError("unsupported_language")
-        relative = self.workspace.relative(source)
+        external = not source.is_relative_to(self.workspace.root)
+        relative = source.name if external else self.workspace.relative(source)
         with TemporaryDirectory(prefix="smooth-code-navigation-") as temporary:
             root = Path(temporary) / "project"
-            self._copy(source, root, required=True)
-            if operation != "diagnostics":
+            self._copy(source, root / relative, required=True)
+            if operation != "diagnostics" and not external:
                 try:
                     await self._snapshot(root, source, (root / relative).stat().st_size)
                 except TimeoutError:
@@ -89,6 +90,9 @@ class PythonNavigation:
                 raise ToolInputError("navigation_failed") from None
             if "error" in reply:
                 raise ToolInputError(reply["error"])
+            if external:
+                for item in reply["diagnostics" if operation == "diagnostics" else "locations"]:
+                    item["path"] = self.workspace.display_path(source)
             return reply
 
     async def _snapshot(self, root: Path, source: Path, total: int) -> None:
@@ -98,14 +102,14 @@ class PythonNavigation:
             async for path in self.workspace.files(self.workspace.root):
                 if path == source or path.suffix not in _PYTHON_EXTENSIONS or rules.ignored(path):
                     continue
-                size = self._copy(path, root, required=False)
+                size = self._copy(path, root / self.workspace.relative(path), required=False)
                 if size is not None:
                     total += size
                     remaining -= 1
                     if remaining < 0 or total > _MAX_PROJECT_BYTES:
                         raise ToolInputError("navigation_limit")
 
-    def _copy(self, path: Path, root: Path, *, required: bool) -> int | None:
+    def _copy(self, path: Path, destination: Path, *, required: bool) -> int | None:
         try:
             with self.workspace.file(str(path)).open("rb") as handle:
                 data = handle.read(_MAX_FILE_BYTES + 1)
@@ -113,7 +117,6 @@ class PythonNavigation:
                 if required:
                     raise ToolInputError("navigation_file_blocked")
                 return None
-            destination = root / self.workspace.relative(path)
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(data)
             return len(data)

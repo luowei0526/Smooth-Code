@@ -35,6 +35,7 @@ class ToolAccess:
     source: str = "local"
     overwrite_argument: str | None = None
     parallel_safe: bool = False
+    allow_external_path: bool = False
 
 
 @dataclass(frozen=True)
@@ -44,3 +45,4 @@ class ApprovalRequest:
     operation: Operation
     target: Path | None
     arguments: dict[str, JsonValue]
+    outside_workspace: bool = False

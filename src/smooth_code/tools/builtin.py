@@ -25,16 +25,20 @@ def create_tool_registry(
     session_output: bool = False,
     command_denylist: tuple[str, ...] = (),
     secrets: tuple[str, ...] = (),
+    allow_external_paths: bool = True,
 ) -> ToolRegistry:
     rules = rule_store if rule_store is not None else RuleStore(user_rules_directory())
     protected = (rules.directory, user_rules_directory(), Path(sys.prefix), Path(sys.base_prefix))
-    workspace = Workspace(workspace_root, protected=protected)
+    workspace_protected = (*protected, output_directory) if output_directory is not None else protected
+    workspace = Workspace(workspace_root, protected=workspace_protected)
     output_workspace = (Workspace(output_directory, protected=protected, session_output=session_output)
                         if output_directory is not None else None)
     files = FileTools(workspace, output_workspace)
     denylist = frozenset(map(command_name, command_denylist))
-    permissions = PermissionManager(workspace, output_workspace=output_workspace, mode=permission_mode,
-                                    rules=rules, confirm=confirm, command_denylist=denylist)
+    permissions = PermissionManager(
+        workspace, output_workspace=output_workspace, mode=permission_mode, rules=rules, confirm=confirm,
+        command_denylist=denylist, allow_external_paths=allow_external_paths,
+    )
     return ToolRegistry([
         CALCULATOR, *files.tools(), *SearchTools(workspace).tools(), *GitReadTools(workspace).tools(),
         *PythonNavigation(workspace).tools(), command_tool(workspace, denylist=denylist, output=output_workspace,

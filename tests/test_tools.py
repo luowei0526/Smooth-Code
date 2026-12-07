@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 import pytest
 
 from smooth_code.llm.base import FunctionCall, FunctionDefinition, ToolCall, ToolDefinition
-from smooth_code.security.models import Operation, PermissionMode, ToolAccess
+from smooth_code.security.models import Approval, Operation, PermissionMode, ToolAccess
 from smooth_code.tools.base import Tool, ToolInputError
 from smooth_code.tools.builtin import create_tool_registry
 from smooth_code.tools.commands import OUTPUT_BYTES, _run_process
@@ -20,7 +20,7 @@ from smooth_code.utils.exceptions import AgentError
 @pytest.fixture
 def workspace_dir():
     with TemporaryDirectory(prefix="smooth-code-tools-") as directory:
-        workspace = Path(directory) / "workspace"
+        workspace = Path(directory).resolve() / "workspace"
         workspace.mkdir()
         yield workspace
 
@@ -187,6 +187,40 @@ def test_search_filters_context_and_pagination(workspace_dir, monkeypatch, backe
     assert invoke(registry, "SearchText", query="(", regex=True)["error"] == "invalid_regex"
 
 
+@pytest.mark.parametrize("backend", ["rg", "python"])
+def test_external_search_confines_scope_and_returns_reusable_paths(workspace_dir, monkeypatch, backend):
+    from smooth_code.tools import search
+
+    if backend == "python":
+        monkeypatch.setattr(search, "find_rg", lambda: None)
+    elif search.find_rg() is None:
+        pytest.skip("ripgrep unavailable")
+    outside = workspace_dir.parent / "outside"
+    outside.mkdir()
+    (outside / ".gitignore").write_text("ignored.txt\n", encoding="utf-8")
+    for name in ("a.txt", "b.txt", "auth.json", "ignored.txt"):
+        (outside / name).write_text("before\nneedle\nafter\nneedle\n", encoding="utf-8")
+    (outside.parent / "sibling.txt").write_text("needle\n", encoding="utf-8")
+    registry = create_tool_registry(workspace_dir, permission_mode=PermissionMode.TRUST)
+    listing = invoke(registry, "ListDirectory", path=str(outside))["result"]
+    assert listing["path"] == outside.as_posix()
+    assert {entry["name"] for entry in listing["entries"]} == {".gitignore", "a.txt", "b.txt", "ignored.txt"}
+    files = invoke(registry, "SearchFiles", path=str(outside), pattern="*.txt")["result"]["files"]
+    assert files == [(outside / name).as_posix() for name in ("a.txt", "b.txt")]
+    query = {"path": str(outside), "query": "needle", "context": 1, "limit": 1}
+    rows = []
+    page = invoke(registry, "SearchText", **query)["result"]
+    for _ in range(4):
+        rows.extend(page["matches"])
+        if not page["truncated"]:
+            break
+        page = invoke(registry, "SearchText", **query, cursor=page["next_cursor"])["result"]
+    assert not page["truncated"]
+    assert [(row["path"], row["line"]) for row in rows] == [(path, line) for path in files for line in (2, 4)]
+    assert rows[0]["context"] == [{"line": 1, "text": "before"}, {"line": 3, "text": "after"}]
+    assert invoke(registry, "ReadFile", path=rows[0]["path"])["ok"]
+
+
 def test_read_only_git_tools_in_plan_mode(workspace_dir):
     git = shutil.which("git")
     if git is None:
@@ -209,6 +243,22 @@ def test_read_only_git_tools_in_plan_mode(workspace_dir):
     assert "+staged" in invoke(registry, "GitDiff", scope="staged")["result"]["diff"]
     assert "+unstaged" in invoke(registry, "GitDiff", path="a.txt")["result"]["diff"]
     assert invoke(registry, "GitDiff", path="auth.json")["error"] == "excluded_path"
+
+    separate = workspace_dir.parent / "separate"
+    separate.mkdir()
+    seen = []
+
+    async def confirm(request):
+        seen.append(request.target)
+        return Approval.ONCE
+
+    registry = create_tool_registry(separate, permission_mode=PermissionMode.PLAN, confirm=confirm)
+    target = workspace_dir / "a.txt"
+    status = invoke(registry, "GitStatus", path=str(target))["result"]
+    assert status["unstaged"] == [{"path": target.as_posix(), "status": "M"}]
+    assert status["untracked"] == []
+    assert "+unstaged" in invoke(registry, "GitDiff", path=str(target))["result"]["diff"]
+    assert seen == [target, target]
 
 
 def test_batch_edits_validate_original_ranges_and_preserve_crlf(workspace_dir):
@@ -238,6 +288,25 @@ def test_python_navigation_uses_static_src_layout(workspace_dir):
     errors = invoke(registry, "GetDiagnostics", path="broken.py")["result"]["diagnostics"]
     assert errors and errors[0]["path"] == "broken.py"
     assert invoke(registry, "FindDefinition", path="main.py", line=99, column=2)["error"] == "invalid_position"
+
+
+def test_external_python_navigation_uses_only_selected_source(workspace_dir):
+    outside = workspace_dir.parent / "outside"
+    outside.mkdir()
+    target = outside / "main.py"
+    target.write_text("from sibling import helper\nhelper()\nvalue = 1\nprint(value)\n", encoding="utf-8")
+    (outside / "sibling.py").write_text("def helper(): pass\n", encoding="utf-8")
+    broken = outside / "broken.py"
+    broken.write_text("def broken(\n", encoding="utf-8")
+    registry = create_tool_registry(workspace_dir, permission_mode=PermissionMode.TRUST)
+    result = invoke(registry, "FindDefinition", path=str(target), line=2, column=2)
+    assert result["result"]["locations"] == []
+    result = invoke(registry, "FindDefinition", path=str(target), line=4, column=8)
+    assert result["result"]["locations"] == [{"path": target.as_posix(), "line": 3, "column": 1, "name": "value"}]
+    result = invoke(registry, "FindReferences", path=str(target), line=3, column=1)
+    assert any(item["path"] == target.as_posix() and item["line"] == 4 for item in result["result"]["locations"])
+    errors = invoke(registry, "GetDiagnostics", path=str(broken))["result"]["diagnostics"]
+    assert errors and errors[0]["path"] == broken.as_posix()
 
 
 def test_command_archive_keeps_tail_and_redacts(workspace_dir):
@@ -342,6 +411,8 @@ def test_read_tool_output_uses_the_injected_directory(workspace_dir):
     assert output["next_line"] == 2
     assert invoke(registry, "ReadToolOutput", path="missing.txt")["error"] == "not_found"
     assert invoke(registry, "ReadToolOutput", path="../workspace/answer.txt")["error"] == "invalid_path"
+    assert invoke(registry, "ReadFile", path=str(output_directory / "answer.txt"))["error"] == "excluded_path"
+    assert invoke(registry, "ReadToolOutput", path=str(workspace_dir / "answer.txt"))["error"] == "path_outside_workspace"
 
 
 def test_local_command_argv_cwd_and_truncation(workspace_dir):

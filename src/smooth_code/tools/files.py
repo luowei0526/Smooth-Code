@@ -64,15 +64,19 @@ class FileTools:
         self.output_workspace = output_workspace
 
     def tools(self) -> Iterator[Tool]:
-        yield make_tool("ReadFile", "Read a page of a UTF-8 workspace file. Line numbers start at 1.",
-                        TextPage, self.read_file, access=ToolAccess(Operation.READ, "path", parallel_safe=True))
-        yield make_tool("WriteFile", "Write UTF-8 text at a workspace path. Set overwrite to replace an existing file.",
+        yield make_tool("ReadFile", "Read a page of a UTF-8 file. Line numbers start at 1. "
+                        "External absolute paths are subject to permissions.",
+                        TextPage, self.read_file,
+                        access=ToolAccess(Operation.READ, "path", parallel_safe=True, allow_external_path=True))
+        yield make_tool("WriteFile", "Write UTF-8 text to a local path. Set overwrite to replace an existing file. "
+                        "External absolute paths are subject to permissions.",
                         WriteFileArguments, self.write_file,
-                        access=ToolAccess(Operation.CREATE, "path", overwrite_argument="overwrite"))
+                        access=ToolAccess(Operation.CREATE, "path", overwrite_argument="overwrite", allow_external_path=True))
         yield make_tool("EditFile", "Replace unique exact text in one UTF-8 file. Use edits for an atomic batch.",
-                        EditFileArguments, self.edit_file, access=ToolAccess(Operation.WRITE, "path"))
-        yield make_tool("ListDirectory", "List immediate workspace entries, including their types.",
-                        DirectoryArguments, self.list_directory, access=ToolAccess(Operation.READ, "path", parallel_safe=True))
+                        EditFileArguments, self.edit_file, access=ToolAccess(Operation.WRITE, "path", allow_external_path=True))
+        yield make_tool("ListDirectory", "List immediate directory entries, including their types.",
+                        DirectoryArguments, self.list_directory,
+                        access=ToolAccess(Operation.READ, "path", parallel_safe=True, allow_external_path=True))
         yield make_tool("ReadToolOutput", "Read archived output by relative path and lines, character offset, or literal query.",
                         OutputPage, self.read_output, access=ToolAccess(Operation.READ, "path", output_scope=True, parallel_safe=True))
 
@@ -91,7 +95,7 @@ class FileTools:
             raise ToolInputError("not_file")
         data = _encode_text(args.content, WRITE_BYTES)
         _write_atomically(path, data, overwrite=args.overwrite)
-        return {"path": self.workspace.relative(path), "bytes_written": len(data)}
+        return {"path": self.workspace.display_path(path), "bytes_written": len(data)}
 
     async def edit_file(self, args: EditFileArguments) -> JsonValue:
         path = self.workspace.file(args.path)
@@ -137,13 +141,13 @@ class FileTools:
                     raise ToolInputError("edit_target_changed")
 
         _write_atomically(path, edited, overwrite=True, before_replace=confirm_original)
-        return {"path": self.workspace.relative(path), "replacements": len(edits)}
+        return {"path": self.workspace.display_path(path), "replacements": len(edits)}
 
     async def list_directory(self, args: DirectoryArguments) -> JsonValue:
         directory = self.workspace.directory(args.path)
         entries = sorted(await self.workspace.entries(directory), key=lambda entry: entry[0].name)
         return {
-            "path": self.workspace.relative(directory),
+            "path": self.workspace.display_path(directory),
             "entries": [{"name": path.name, "type": kind} for path, kind in entries[:MAX_RESULTS]],
             "truncated": len(entries) > MAX_RESULTS,
         }
@@ -165,7 +169,7 @@ async def _read_page(workspace: Workspace, args: TextPage) -> JsonValue:
             lines.append(_decode_text(raw, first_line=number == 1))
             page_bytes += len(raw)
     return {
-        "path": workspace.relative(path), "start_line": args.start_line,
+        "path": workspace.display_path(path), "start_line": args.start_line,
         "end_line": args.start_line + len(lines) - 1, "next_line": next_line, "content": "".join(lines),
     }
 

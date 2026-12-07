@@ -61,8 +61,9 @@ def find_rg() -> Path | None:
 
 
 class IgnoreRules:
-    def __init__(self, workspace: Workspace) -> None:
+    def __init__(self, workspace: Workspace, root: Path | None = None) -> None:
         self.workspace = workspace
+        self.root = workspace.root if root is None else root
         self._specs: dict[Path, GitIgnoreSpec] = {}
 
     def _spec(self, folder: Path) -> GitIgnoreSpec:
@@ -78,7 +79,7 @@ class IgnoreRules:
         return self._specs[folder]
 
     def ignored(self, path: Path) -> bool:
-        root = self.workspace.root
+        root = self.root
         folders = [root]
         parts = path.relative_to(root).parts
         for count in range(1, len(parts) + 1):
@@ -102,9 +103,9 @@ class SearchTools:
         self.workspace = workspace
 
     def tools(self) -> tuple[Tool, Tool]:
-        read = ToolAccess(Operation.READ, "path", parallel_safe=True)
+        read = ToolAccess(Operation.READ, "path", parallel_safe=True, allow_external_path=True)
         return (
-            make_tool("SearchFiles", "Find workspace files by glob with filters and a pagination cursor.",
+            make_tool("SearchFiles", "Find local files by glob with filters and a pagination cursor.",
                       FileSearchArguments, self.search_files, access=read),
             make_tool("SearchText", "Find literal text or regex matches with line numbers, context and pagination.",
                       TextSearchArguments, self.search_text, access=read),
@@ -123,7 +124,7 @@ class SearchTools:
         key, previous = _cursor(args)
         matches = []
         for path in await self._candidates(root, args, find_rg()):
-            name = self.workspace.relative(path)
+            name = self.workspace.display_path(path)
             if (name, 0) > previous and _matches_glob(path.relative_to(root).parts, pattern):
                 matches.append(name)
                 if len(matches) > args.limit:
@@ -144,9 +145,10 @@ class SearchTools:
         rg = None if root.is_file() else find_rg()
         pattern = _compile(args) if rg is None else None
         paths = [path for path in await self._candidates(root, args, rg)
-                 if self.workspace.relative(path) >= previous[0]]
+                 if self.workspace.display_path(path) >= previous[0]]
+        cwd = self.workspace.root if root.is_relative_to(self.workspace.root) else root
         matches = []
-        async for row in self._matches(paths, args, rg, pattern, root.is_file(), previous):
+        async for row in self._matches(paths, args, rg, pattern, root.is_file(), previous, cwd):
             if (row["path"], row["line"]) > previous:
                 matches.append(row)
                 if len(matches) > args.limit:
@@ -164,8 +166,9 @@ class SearchTools:
             parts = (root.name,)
             return [self.workspace.file(str(root))] if _passes_globs(parts, include, exclude) else []
         self.workspace.directory(str(root))
-        ignore = IgnoreRules(self.workspace)
-        if rg is None:
+        external = not root.is_relative_to(self.workspace.root)
+        ignore = IgnoreRules(self.workspace, root if external else None)
+        if rg is None or external:
             names = [path async for path in self.workspace.files(root)]
         else:
             flags = ["--files", "--null", "--hidden"]
@@ -192,13 +195,13 @@ class SearchTools:
                     candidates.append(checked)
             except (ToolInputError, OSError):
                 continue
-        return sorted(candidates, key=self.workspace.relative)
+        return sorted(candidates, key=self.workspace.display_path)
 
-    async def _matches(self, paths, args, rg, pattern, explicit, previous) -> AsyncIterator[dict]:
+    async def _matches(self, paths, args, rg, pattern, explicit, previous, cwd: Path) -> AsyncIterator[dict]:
         if rg is None:
             for path in paths:
                 try:
-                    name = self.workspace.relative(path)
+                    name = self.workspace.display_path(path)
                     after = previous[1] if name == previous[0] else 0
                     for row in await _python_matches(path, pattern, after, args.limit + 1):
                         yield {"path": name, **row}
@@ -212,16 +215,16 @@ class SearchTools:
         if not args.regex:
             flags.append("--fixed-strings")
         flags.extend(("-e", args.query))
-        names = [self.workspace.relative(path) for path in paths]
+        names = [path.relative_to(cwd).as_posix() for path in paths]
         groups = []
-        if names and names[0] == previous[0]:
+        if paths and self.workspace.display_path(paths[0]) == previous[0]:
             groups.append(([names.pop(0)], previous[1] + args.limit + 1))
         groups.extend((batch, args.limit + 1) for batch in _batches(names))
         for batch, limit in groups or [(None, 1)]:
             if batch is None and not args.regex:
                 return
             targets = [f"./{name}" for name in batch] if batch is not None else ["-"]
-            _code, output = await _rg(rg, self.workspace.root, [*flags, "--max-count", str(limit), "--", *targets],
+            _code, output = await _rg(rg, cwd, [*flags, "--max-count", str(limit), "--", *targets],
                                       regex_mode=args.regex)
             rows = []
             for line in output.splitlines():
@@ -233,7 +236,8 @@ class SearchTools:
                     if name is not None and text is not None:
                         start = data["submatches"][0]["start"] if data["submatches"] else 0
                         col = len(text.encode("utf-8")[:start].decode("utf-8", errors="ignore"))
-                        rows.append({"path": Path(name).as_posix(), **_row(data["line_number"], text.rstrip("\r\n"), col)})
+                        rows.append({"path": self.workspace.display_path(cwd / name),
+                                     **_row(data["line_number"], text.rstrip("\r\n"), col)})
                 if record["type"] == "end":
                     if data["binary_offset"] is None:
                         for row in rows:

@@ -26,6 +26,8 @@ class TerminalConfirmation:
             return Approval.DENY
 
         header = f"工具 {request.tool}，来源 {request.source}，操作 {request.operation}"
+        if request.outside_workspace:
+            header += "，访问工作区外路径"
         self._console.print(Text(terminal_text(_redact(header, self._secret))))
         if request.target is not None:
             self._console.print(Text(f"目标 {terminal_text(_redact(str(request.target), self._secret))}"))
