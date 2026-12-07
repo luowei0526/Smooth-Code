@@ -249,7 +249,7 @@ def test_memory_updates_same_id_deletes_and_supports_offline_commands(homes, aut
 
 
 @pytest.mark.parametrize("failure", [
-    "credentials", "unverified", "inferred", "project_only", "invalid", "rate_limit", "timeout",
+    "credentials", "unverified", "inferred", "project_only", "invalid", "incomplete", "rate_limit", "timeout",
 ])
 def test_memory_analysis_failures_preserve_success_and_skip_unsafe_updates(homes, auth, monkeypatch, failure):
     project, _, user_dir = homes
@@ -271,6 +271,8 @@ def test_memory_analysis_failures_preserve_success_and_skip_unsafe_updates(homes
             return httpx.Response(429)
         if failure == "invalid":
             return _response('{"operations": "invalid"}')
+        if failure == "incomplete":
+            return _response('{"operations": []}', finish_reason="content_filter")
         text = "api_key=generated-secret-value" if failure == "credentials" else "使用 uv"
         quote = {
             "unverified": "不存在的原话", "inferred": "这个项目使用 uv", "project_only": "始终使用 pip",
@@ -286,6 +288,31 @@ def test_memory_analysis_failures_preserve_success_and_skip_unsafe_updates(homes
     assert storage.read_json(directory / "state.json")["status"] == "succeeded"
     audit = [row for row in storage.read_lines(directory / "events.jsonl") if row["kind"] == "memory_update_request"]
     assert len(audit) == 1 and credential.encode() not in (directory / "requests" / audit[0]["file"]).read_bytes()
+
+
+def test_memory_saves_verified_change_alongside_rejected_candidates(homes, auth, monkeypatch):
+    project, _, user_dir = homes
+    valid_quote = "本项目遵循蓝色接口规范"
+    secret = "password=generated-value"
+
+    def provider(request):
+        data = _analysis(json.loads(request.content))
+        if data is None:
+            return _response("已完成")
+        return _update(
+            _proposal(data, "project", "模型改写过的证据", "不可保存"),
+            _proposal(data, "project", valid_quote, secret),
+            _proposal(data, "project", valid_quote, "无效目标", action="update", target="mem_" + "f" * 32),
+            _proposal(data, "project", valid_quote, valid_quote),
+        )
+
+    _mock(monkeypatch, auth, provider, Settings())
+    result = _run(project, valid_quote)
+    assert result.exit_code == 0 and result.stdout == "已完成\n"
+    assert "MemoryStoreError" not in result.stderr and secret not in result.stderr
+    memory = MemoryManager(project, storage_project=Path.cwd())
+    assert [entry.text for entry in memory.show(Scope.PROJECT)] == [valid_quote]
+    assert not (user_dir / "memory.md").exists()
 
 
 @pytest.mark.parametrize("configured_limit, expected_limit", [(None, 16384), (1024, 1024)])

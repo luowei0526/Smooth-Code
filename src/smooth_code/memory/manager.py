@@ -6,12 +6,13 @@ import json
 import logging
 import os
 import re
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
 from smooth_code.llm.base import (
     AssistantMessage, CompletionRequest, CompletionResponse, SystemMessage, ToolMessage, UserMessage,
@@ -209,6 +210,8 @@ class MemoryManager:
         try:
             async with asyncio.timeout(UPDATE_TIMEOUT_SECONDS):
                 await self._update(journal, complete, measure, max_output_tokens)
+        except TimeoutError:
+            logger.warning("Long-term memory analysis timed out.")
         except Exception as error:
             # Once the Agent turn is complete, memory failures only affect this optional update.
             logger.warning("Long-term memory update did not complete (%s).", type(error).__name__)
@@ -221,8 +224,8 @@ class MemoryManager:
         for scope, store in self._stores.items():
             try:
                 bases[scope] = store.load()
-            except MemoryStoreError:
-                logger.warning("A long-term memory scope is unavailable for update.")
+            except MemoryStoreError as error:
+                logger.warning("Long-term memory scope %s is unavailable for update. %s", scope, error)
         if not bases:
             return
         inventory = {
@@ -256,8 +259,13 @@ class MemoryManager:
             logger.warning("Long-term memory analysis reached the output limit (%d tokens).", limit)
             return
         if response.finish_reason != "stop" or response.message.tool_calls:
-            raise MemoryStoreError("记忆分析没有返回完整结果。")
-        proposal = _Proposal.model_validate_json(response.message.content or "")
+            logger.warning("Long-term memory analysis did not return a final response.")
+            return
+        try:
+            proposal = _Proposal.model_validate_json(response.message.content or "")
+        except ValidationError:
+            logger.warning("Long-term memory analysis returned an invalid proposal.")
+            return
         changes = self._apply(proposal.operations, bases, inventory, sources, journal.id)
         changed = False
         for scope, entries in changes.items():
@@ -268,8 +276,8 @@ class MemoryManager:
                     logger.info("Long-term memory changed during analysis. Skipped stale update.")
                 else:
                     changed = True
-            except MemoryStoreError:
-                logger.warning("A long-term memory scope could not be saved.")
+            except MemoryStoreError as error:
+                logger.warning("Long-term memory scope %s could not be saved. %s", scope, error)
         if changed:
             report(Metric(category="memory", outcome="succeeded"))
 
@@ -280,27 +288,33 @@ class MemoryManager:
         result = {scope: list(base.entries) for scope, base in bases.items()}
         visible = {scope: {entry["id"] for entry in items} for scope, items in inventory.items()}
         touched = set()
+        skipped: Counter[str] = Counter()
         for operation in operations:
             scope = operation.scope
             witness = sources.get(operation.source_message_id)
             if (scope not in result or not witness or operation.evidence_quote not in witness["text"]
                     or self._unsafe(operation.evidence_quote)
                     or scope is Scope.USER and not _is_user_preference(witness, operation.evidence_quote)):
-                raise MemoryStoreError("记忆变更缺少可验证的当前轮证据。")
+                skipped["unverified evidence"] += 1
+                continue
+            if not isinstance(operation, _Delete) and (
+                not scope.accepts(operation.category) or self._unsafe(operation.text)
+            ):
+                skipped["unsuitable content"] += 1
+                continue
             entries = result[scope]
             index = None
             if not isinstance(operation, _Add):
                 identity = (scope, operation.id)
                 if operation.id not in visible[scope] or identity in touched:
-                    raise MemoryStoreError("记忆变更目标无效。")
+                    skipped["invalid target"] += 1
+                    continue
                 touched.add(identity)
                 index = next(i for i, entry in enumerate(entries) if entry.id == operation.id)
             if isinstance(operation, _Delete):
                 assert index is not None
                 entries.pop(index)
                 continue
-            if not scope.accepts(operation.category) or self._unsafe(operation.text):
-                raise MemoryStoreError("记忆变更包含不适合保存的内容。")
             canonical = normalized(operation.text)
             if not canonical or any(i != index and normalized(entry.text) == canonical for i, entry in enumerate(entries)):
                 continue
@@ -313,6 +327,9 @@ class MemoryManager:
             identifier = entries.pop(index).id if index is not None else f"mem_{uuid4().hex}"
             entries.insert(0, Entry(id=identifier, category=operation.category, text=operation.text,
                                     source=Source(session_id=session_id, message_id=operation.source_message_id)))
+        if skipped:
+            reasons = ", ".join(f"{reason}: {count}" for reason, count in sorted(skipped.items()))
+            logger.info("Skipped rejected long-term memory changes (%s).", reasons)
         return result
 
     def _turn_data(self, journal: SessionJournal) -> tuple[dict[str, dict[str, str]], list[dict]]:
