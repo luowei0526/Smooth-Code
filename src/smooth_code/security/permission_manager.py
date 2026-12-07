@@ -5,6 +5,7 @@ import os
 import sqlite3
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractContextManager, nullcontext
+from contextvars import ContextVar
 from copy import deepcopy
 from pathlib import Path
 from typing import cast
@@ -18,6 +19,12 @@ from smooth_code.tools.base import ToolInputError
 from smooth_code.tools.workspace import ExternalAccess, Workspace
 
 type Confirmer = Callable[[ApprovalRequest], Awaitable[Approval]]
+type ProgramIdentity = tuple[Path, int, int, int, int]
+type SessionGrants = set[tuple[str, ProgramIdentity | None]]
+
+approval_wait: ContextVar[Callable[[], AbstractContextManager[None]]] = ContextVar(
+    "approval_wait", default=nullcontext,
+)
 
 
 class PermissionManager:
@@ -31,6 +38,7 @@ class PermissionManager:
         confirm: Confirmer | None = None,
         command_denylist: frozenset[str] = frozenset(),
         allow_external_paths: bool = False,
+        session_grants: SessionGrants | None = None,
     ) -> None:
         self._workspace = workspace
         self._output_workspace = output_workspace
@@ -40,6 +48,7 @@ class PermissionManager:
         self._command_denylist = command_denylist
         self._allow_external_paths = allow_external_paths
         self._approval_lock = asyncio.Lock()
+        self._session_grants = session_grants
 
     def execution_scope(self, external: ExternalAccess | None) -> AbstractContextManager[None]:
         if external is None:
@@ -119,7 +128,13 @@ class PermissionManager:
         fingerprint = _fingerprint(scope, tool, access, operation, effective,
                                    program=program_before[0] if program_before is not None else None,
                                    external=external)
-        if self._rules is not None and self._rules.contains(fingerprint):
+        session_key = (fingerprint, program_before)
+
+        def has_grant() -> bool:
+            return ((self._session_grants is not None and session_key in self._session_grants)
+                    or (self._rules is not None and self._rules.contains(fingerprint)))
+
+        if has_grant():
             return effective, external
 
         if self._confirm is None:
@@ -137,15 +152,21 @@ class PermissionManager:
 
         async with self._approval_lock:
             check_unchanged()
-            if self._rules is not None and self._rules.contains(fingerprint):
+            if has_grant():
                 return effective, external
-            decision = await self._confirm(ApprovalRequest(
-                tool, access.source, operation, target, deepcopy(effective), outside_workspace=external is not None,
-            ))
-            if decision not in (Approval.ONCE, Approval.ALWAYS):
+            with approval_wait.get()():
+                decision = await self._confirm(ApprovalRequest(
+                    tool, access.source, operation, target, deepcopy(effective), outside_workspace=external is not None,
+                    session_available=self._session_grants is not None,
+                ))
+            if decision not in (Approval.ONCE, Approval.SESSION, Approval.ALWAYS):
                 raise ToolInputError("permission_denied")
             check_unchanged()
-            if decision is Approval.ALWAYS:
+            if decision is Approval.SESSION:
+                if self._session_grants is None:
+                    raise ToolInputError("permission_rule_unavailable")
+                self._session_grants.add(session_key)
+            elif decision is Approval.ALWAYS:
                 if self._rules is None:
                     raise ToolInputError("permission_rule_unavailable")
                 try:
@@ -174,7 +195,7 @@ def _fingerprint(
     return hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode("ascii")).hexdigest()
 
 
-def _program_identity(path: Path) -> tuple[Path, int, int, int, int]:
+def _program_identity(path: Path) -> ProgramIdentity:
     try:
         resolved = path.resolve(strict=True)
         info = resolved.stat()

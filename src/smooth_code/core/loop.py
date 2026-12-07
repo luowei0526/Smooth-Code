@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable, Iterable
-from contextlib import ExitStack, aclosing
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import ExitStack, aclosing, contextmanager
 from itertools import groupby, islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -26,6 +26,7 @@ from smooth_code.llm.base import (
 from smooth_code.llm.tokens import RequestMeasure, TokenCounter, encode_payload
 from smooth_code.memory.manager import MemoryManager
 from smooth_code.security.models import Operation, PermissionMode
+from smooth_code.security.permission_manager import approval_wait
 from smooth_code.sessions.journal import SessionJournal
 from smooth_code.tools.base import Tool
 from smooth_code.tools.output_manager import ToolOutputManager
@@ -93,8 +94,23 @@ class AgentLoop:
 
         def check_deadline() -> None:
             # Cached responses and small tools can finish without yielding to the event loop.
+            deadline = timeout.when()
             if deadline is not None and loop.time() >= deadline:
                 raise TurnTimeoutError("Agent 单轮任务超时。")
+
+        @contextmanager
+        def pause_deadline() -> Iterator[None]:
+            check_deadline()
+            deadline = timeout.when()
+            if deadline is None:
+                yield
+                return
+            started = loop.time()
+            timeout.reschedule(None)
+            try:
+                yield
+            finally:
+                timeout.reschedule(deadline + (loop.time() - started))
 
         try:
             with ExitStack() as stack:
@@ -142,10 +158,11 @@ class AgentLoop:
                         return MemoryManager.with_recall(request, recalled, measure, stream=stream)
 
                 async with timeout:
+                    stack.callback(approval_wait.reset, approval_wait.set(pause_deadline))
                     if journal is not None and prompt is None:
                         await self._recover(journal, state, retry_tool, skip_tool, check_deadline)
                     final = await self._run(state, stream, on_text, on_reasoning, check_deadline, journal, outputs,
-                                            context, deadline, with_recall)
+                                            context, timeout.when, with_recall)
         except (TimeoutError, TurnTimeoutError) as error:
             if not timeout.expired() and not isinstance(error, TurnTimeoutError):
                 state.status = TurnStatus.FAILED
@@ -179,7 +196,7 @@ class AgentLoop:
         journal: SessionJournal | None,
         outputs: ToolOutputManager,
         context: ContextManager,
-        deadline: float | None,
+        deadline: Callable[[], float | None],
         with_recall: Callable[[CompletionRequest], CompletionRequest] | None,
     ) -> CompletionResponse:
         used_ids: set[str] = set()
@@ -193,7 +210,7 @@ class AgentLoop:
             if max_steps is not None and state.steps >= max_steps:
                 raise StepLimitError("Agent 已达到最大模型步数，任务未完成。")
             raw = journal.messages if journal is not None else state.messages
-            messages = await outputs.project(raw, deadline=deadline, fresh=fresh)
+            messages = await outputs.project(raw, deadline=deadline(), fresh=fresh)
             advertised = {}
             if self._mcp is not None:
                 await self._mcp.refresh()

@@ -32,6 +32,7 @@ from smooth_code.memory.manager import MemoryManager
 from smooth_code.memory.store import Scope
 from smooth_code.security.confirmation import TerminalConfirmation, terminal_text
 from smooth_code.security.models import PermissionMode
+from smooth_code.security.permission_manager import SessionGrants
 from smooth_code.sessions.manager import SessionManager
 from smooth_code.skills import SkillCatalog
 from smooth_code.teams.cli import team_commands
@@ -150,6 +151,7 @@ async def _agent(
     permission_mode: PermissionMode | None, session_id: str | None, *, no_session: bool = False,
     retry_tool: str | None = None, skip_tool: str | None = None, no_mcp: bool = False, interactive: bool = False,
     teams: InteractiveTeams | None = None, team_event: str | None = None,
+    session_grants: SessionGrants | None = None,
 ) -> None:
     stdout = Console()
     stderr = Console(stderr=True)
@@ -257,6 +259,7 @@ async def _agent(
                 output_directory=output_directory, session_output=journal is not None,
                 command_denylist=settings.permissions.command_denylist,
                 secrets=(secret, *mcp_secrets), allow_external_paths=not automated,
+                session_grants=session_grants if not automated else None,
             )
             skills = SkillCatalog()
             for tool in skills.tools():
@@ -505,6 +508,7 @@ async def _shell(workspace: Path | None, stream: bool, no_mcp: bool) -> None:
     lexer = None if console.no_color else SimpleLexer("ansibrightblue")
     reader = PromptSession(lexer=lexer) if terminal else None
     team_output: list[str] = []
+    grants_by_session: dict[str, SessionGrants] = {}
     foreground = False
 
     def display_team(text: str) -> None:
@@ -522,7 +526,8 @@ async def _shell(workspace: Path | None, stream: bool, no_mcp: bool) -> None:
         foreground = True
         try:
             await _agent(prompt, stream, None, workspace, permission, identifier,
-                         interactive=True, teams=teams, **options)
+                         interactive=True, teams=teams, session_grants=grants_by_session.setdefault(identifier, set()),
+                         **options)
         finally:
             foreground = False
             for message in team_output:

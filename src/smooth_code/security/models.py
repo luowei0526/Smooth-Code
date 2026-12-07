@@ -23,6 +23,7 @@ class Operation(StrEnum):
 
 class Approval(StrEnum):
     ONCE = "once"
+    SESSION = "session"
     ALWAYS = "always"
     DENY = "deny"
 
@@ -46,3 +47,4 @@ class ApprovalRequest:
     target: Path | None
     arguments: dict[str, JsonValue]
     outside_workspace: bool = False
+    session_available: bool = False

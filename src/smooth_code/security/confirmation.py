@@ -9,7 +9,7 @@ from rich.text import Text
 
 from smooth_code.security.models import Approval, ApprovalRequest
 
-_CHOICES = {"a": Approval.ONCE, "p": Approval.ALWAYS, "d": Approval.DENY}
+_CHOICES = {"a": Approval.ONCE, "s": Approval.SESSION, "p": Approval.ALWAYS, "d": Approval.DENY}
 _PREVIEW_LENGTH = 1200
 
 
@@ -38,13 +38,16 @@ class TerminalConfirmation:
         if long:
             self._console.print(Text("参数预览已截断，按 v 查看完整参数。"))
 
+        self._console.print(Text("等待审批。审批期间暂停整轮任务计时。"))
         read = self._read if self._read is not None else _read_choice
+        session = "  [s] 本会话允许" if request.session_available else ""
         while True:
-            self._console.print(Text("[a] 允许一次  [p] 永久允许  [d] 拒绝" + ("  [v] 查看参数" if long else "")))
+            options = f"[a] 允许一次{session}  [p] 永久允许  [d] 拒绝"
+            self._console.print(Text(options + ("  [v] 查看参数" if long else "")))
             choice = (await read()).strip().lower()
             if choice == "v" and long:
                 self._console.print(Text(arguments))
-            elif choice in _CHOICES:
+            elif choice in _CHOICES and (choice != "s" or request.session_available):
                 return _CHOICES[choice]
             elif not choice:
                 return Approval.DENY
@@ -78,7 +81,7 @@ async def _read_choice() -> str:
                     msvcrt.getwch()
                 elif char == "\x03":
                     raise KeyboardInterrupt
-                elif char in "aApPdDvV\r\x1b":
+                elif char in "aAsSpPdDvV\r\x1b":
                     return char if char != "\x1b" else ""
             await asyncio.sleep(0.05)
 

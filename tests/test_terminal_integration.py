@@ -201,6 +201,9 @@ def test_shell_switches_sessions_and_only_overrides_new_turn_permissions(workspa
     assert first[:2] == ("first", PermissionMode.PLAN)
     assert first[2] == interrupted[2] != another
     assert resumed[:3] == (None, None, another) and resumed[3]["skip_tool"] == "call123"
+    assert first[3]["session_grants"] is interrupted[3]["session_grants"]
+    assert resumed[3]["session_grants"] is second[3]["session_grants"]
+    assert first[3]["session_grants"] is not resumed[3]["session_grants"]
     assert not (workspace / "data" / "sessions").exists()
     assert {row["id"] for row in manager.list()} == {another, calls[0][2]}
     assert [row["id"] for row in default_workspace.list()] == [local_session]

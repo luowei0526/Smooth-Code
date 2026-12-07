@@ -53,6 +53,7 @@ def command_tool(workspace: Workspace, *, denylist: frozenset[str] = frozenset()
 
     return make_tool(
         "RunCommand", "Run one local program with explicit arguments. The working directory is subject to permissions. "
+        "Prefer dedicated tools for file reads and searches, Git status and diffs, and installed Python package versions. "
         "Pass the program and each argument separately. No shell parsing, pipelines or redirection.",
         CommandArguments, run, access=ToolAccess(Operation.COMMAND, "cwd", allow_external_path=True),
     )

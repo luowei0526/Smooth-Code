@@ -36,6 +36,32 @@ def invoke(registry, name, **arguments):
     return asyncio.run(dispatch(registry, name, **arguments))
 
 
+def test_package_version_reads_selected_metadata_without_importing(workspace_dir, monkeypatch):
+    from smooth_code.tools import python_packages
+
+    current = workspace_dir.parent / "current-site"
+    workspace_site = workspace_dir / ".venv" / "Lib" / "site-packages"
+    for site, version in ((current, "8.2.1"), (workspace_site, "9.1.0")):
+        metadata = site / f"sample_package-{version}.dist-info" / "METADATA"
+        metadata.parent.mkdir(parents=True)
+        metadata.write_text(f"Name: sample-package\nVersion: {version}\n\n", encoding="utf-8")
+        (site / "sample_package.py").write_text("raise RuntimeError('must not import')", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(current))
+    monkeypatch.setattr(python_packages.sysconfig, "get_paths", lambda: {
+        "purelib": str(current), "platlib": str(current),
+    })
+    registry = create_tool_registry(workspace_dir, permission_mode=PermissionMode.PLAN)
+    assert invoke(registry, "GetPythonPackageVersion", package="Sample.Package")["result"] == {
+        "package": "sample-package", "version": "8.2.1", "environment": "current",
+    }
+    assert invoke(registry, "GetPythonPackageVersion", package="sample-package", environment="workspace")["result"] == {
+        "package": "sample-package", "version": "9.1.0", "environment": "workspace",
+    }
+    assert invoke(registry, "GetPythonPackageVersion", package="missing")["error"] == "python_package_not_found"
+    assert invoke(registry, "GetPythonPackageVersion", package="../auth.json")["error"] == "invalid_arguments"
+    assert invoke(registry, "ReadFile", path=".venv/Lib/site-packages/sample_package.py")["error"] == "excluded_path"
+
+
 def test_registry_validates_the_advertised_schema_and_keeps_it_stable():
     calls = []
 

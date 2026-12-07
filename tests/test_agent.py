@@ -13,8 +13,9 @@ from smooth_code.core.loop import AgentLoop
 from smooth_code.core.state import TurnState, TurnStatus
 from smooth_code.llm.base import AssistantMessage, SystemMessage, ToolMessage, UserMessage
 from smooth_code.llm.deepseek import AsyncDeepSeekClient
-from smooth_code.security.models import PermissionMode
+from smooth_code.security.models import Approval, PermissionMode
 from smooth_code.tools.base import Tool
+from smooth_code.tools.builtin import create_tool_registry
 from smooth_code.tools.calculator import CALCULATOR
 from smooth_code.utils.exceptions import ProtocolError, StepLimitError, TurnTimeoutError
 
@@ -212,6 +213,66 @@ def test_timeout_or_cancellation_closes_open_response(auth, cancel):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("outcome", ["success", "execution_timeout", "cancel"])
+def test_turn_deadline_pauses_for_approval_and_resumes_afterward(auth, monkeypatch, outcome):
+    from smooth_code.tools import commands
+
+    calls = []
+    state = TurnState()
+
+    async def run(workspace):
+        waiting, decision = asyncio.Event(), asyncio.Event()
+
+        async def confirm(_request):
+            waiting.set()
+            await decision.wait()
+            return Approval.ONCE
+
+        async def execute(executable, args, cwd, timeout, *, env):
+            calls.append(args)
+            if outcome == "execution_timeout":
+                await asyncio.Future()
+            return {"exit_code": 0}
+
+        def respond(request):
+            if json.loads(request.content)["messages"][-1]["role"] == "tool":
+                return answer(request, {"content": "done"}, "stop")
+            call = calculator_call("command")
+            call["function"] = {"name": "RunCommand", "arguments": '{"executable":"python","args":["-c","pass"]}'}
+            return answer(request, {"tool_calls": [call]}, "tool_calls")
+
+        monkeypatch.setattr(commands, "_run_process", execute)
+        registry = create_tool_registry(workspace, confirm=confirm)
+        async with AsyncDeepSeekClient(auth, LLMSettings(), transport=httpx.MockTransport(respond)) as client:
+            agent = AgentLoop(client, AgentSettings(turn_timeout_seconds=0.3), registry)
+            task = asyncio.create_task(agent.run_turn("run", state=state, stream=False))
+            try:
+                await asyncio.wait_for(waiting.wait(), 2)
+                await asyncio.sleep(0.4)
+                assert not task.done() and not calls
+                if outcome == "cancel":
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                    assert not calls and state.status is TurnStatus.CANCELLED
+                    return
+                decision.set()
+                if outcome == "execution_timeout":
+                    with pytest.raises(TurnTimeoutError):
+                        await asyncio.wait_for(asyncio.shield(task), 2)
+                    assert state.status is TurnStatus.TIMED_OUT
+                else:
+                    assert (await asyncio.wait_for(asyncio.shield(task), 2)).message.content == "done"
+                assert calls == [["-c", "pass"]]
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+    with TemporaryDirectory(prefix="smooth-code-approval-") as directory:
+        asyncio.run(run(Path(directory)))
+
+
 def test_backoff_respects_turn_deadline(auth):
     requests = []
     delays = []
@@ -351,7 +412,7 @@ def test_cli_workspace_tools_are_selectable_and_return_results(monkeypatch, auth
     expected = {
         "calculator", "ReadFile", "WriteFile", "EditFile", "ListDirectory",
         "SearchFiles", "SearchText", "RunCommand", "ReadToolOutput",
-        "GitStatus", "GitDiff", "FindDefinition", "FindReferences", "GetDiagnostics",
+        "GitStatus", "GitDiff", "FindDefinition", "FindReferences", "GetDiagnostics", "GetPythonPackageVersion",
     }
 
     def respond(request):

@@ -214,6 +214,54 @@ def test_external_file_grant_does_not_become_a_directory_grant(local_policy):
     assert apply(registry, "SearchText", **arguments)["error"] == "permission_confirmation_required"
 
 
+def test_session_approval_reuses_exact_grants_without_persisting(local_policy, monkeypatch):
+    from smooth_code.tools import commands
+
+    root, rules = local_policy
+    grants = set()
+    command = {"executable": "python", "args": ["-c", "print(1)"]}
+
+    async def confirm(request):
+        assert request.session_available
+        return Approval.SESSION
+
+    async def fake_run(executable, args, cwd, timeout, *, env):
+        return {"exit_code": 0}
+
+    monkeypatch.setattr(commands, "_run_process", fake_run)
+    original = create_tool_registry(root, rule_store=rules, session_grants=grants, confirm=confirm)
+    assert apply(original, "RunCommand", **command)["ok"]
+    same_session = create_tool_registry(root, rule_store=rules, session_grants=grants)
+    assert apply(same_session, "RunCommand", **command)["ok"]
+    assert apply(same_session, "RunCommand", **(command | {"args": ["-c", "print(2)"]}))["error"] == (
+        "permission_confirmation_required"
+    )
+    elsewhere = create_tool_registry(root, rule_store=rules, session_grants=set())
+    assert apply(elsewhere, "RunCommand", **command)["error"] == "permission_confirmation_required"
+    plan = create_tool_registry(root, rule_store=rules, session_grants=grants, permission_mode=PermissionMode.PLAN)
+    assert apply(plan, "RunCommand", **command)["error"] == "permission_plan_read_only"
+    assert not rules.directory.exists()
+
+
+def test_terminal_session_choice_requires_session():
+    async def run(available):
+        sink = io.StringIO()
+        choices = iter(["s", "d"])
+
+        async def read():
+            return next(choices)
+
+        confirm = TerminalConfirmation(Console(file=sink), read=read)
+        decision = await confirm(ApprovalRequest("EditFile", "local", Operation.WRITE, None, {},
+                                                 session_available=available))
+        assert ("[s] 本会话允许" in sink.getvalue()) is available
+        assert "等待审批" in sink.getvalue()
+        return decision
+
+    assert asyncio.run(run(True)) is Approval.SESSION
+    assert asyncio.run(run(False)) is Approval.DENY
+
+
 def test_audited_command_runs_in_a_real_process(local_policy):
     root, rules = local_policy
     registry = create_tool_registry(root, rule_store=rules)

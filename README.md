@@ -50,7 +50,7 @@ uv run smooth-code agent --no-stream "计算 17 × 23。"
 
 可在启动目录的 `AGENTS.md` 中定义主 Agent 的角色和规则。交互终端、`agent` 和 `session resume` 每轮读取一次，文件修改后下一轮生效。即使指定 `--workspace`，仍从启动目录读取。文件内容排在系统消息开头，后接显式设置的 `--system` 和当轮的动态上下文。持久会话可以在 `requests/request_*.json` 中查看实际发送的系统消息。
 
-`config.toml` 的 `[agent]` 可用 `max_steps` 限制单轮逻辑模型请求次数，用 `turn_timeout_seconds` 设置整轮期限。省略某项即取消该项上限。整轮期限覆盖模型请求、API 重试等待及工具处理。按 Ctrl+C 可中断任务，退出码为 130。
+`config.toml` 的 `[agent]` 可用 `max_steps` 限制单轮逻辑模型请求次数，用 `turn_timeout_seconds` 设置整轮执行时限。省略某项即取消该项上限。模型请求、API 重试和工具执行计入时限。等待工具审批时暂停计时，用户作出决定后继续使用剩余时间。按 Ctrl+C 可中断任务，退出码为 130。
 
 ## Agent 技能
 
@@ -101,6 +101,7 @@ uv run smooth-code agent --workspace 'D:\Projects\my-project' '找出 README 中
 | `GitDiff` | 只读查看工作区或暂存区差异，可限定文件或目录 |
 | `FindDefinition` / `FindReferences` | 对 Python 文件执行静态定义与引用查询，外部文件按单文件分析 |
 | `GetDiagnostics` | 获取单个 Python 文件的语法诊断 |
+| `GetPythonPackageVersion` | 读取已安装包的版本元数据。可选择 Smooth Code 当前 Python 环境（`current`）或工作区根目录的 `.venv`（`workspace`） |
 | `RunCommand` | 执行通过权限检查的本地程序，返回 stdout、stderr 和退出码 |
 | `ReadToolOutput` | 按行、字符偏移或关键词读取本次运行归档的工具结果 |
 
@@ -144,7 +145,7 @@ uv run smooth-code agent --permission-mode plan '审阅项目结构并给出修�
 | `plan` | 允许计算、读取和 Python 版本查询，外部读取和外部 `cwd` 的版本查询需要授权。普通命令和所有写入均被拒绝 |
 | `trust` | 自动允许通过路径和工具检查的操作，包括工作区外访问 |
 
-终端确认显示工具、目标和参数，并标出工作区外访问。`RunCommand` 按显式 `cwd` 判断是否涉及外部工作目录。选择 `a` 允许一次、`p` 永久允许或 `d` 拒绝。较长参数可用 `v` 展开。Windows 上按单键选择，其他终端输入选项后按 Enter。确认等待计入整轮时限，无交互终端时需要确认的调用会被拒绝。
+终端确认显示工具、目标和参数，并标出工作区外访问。`RunCommand` 按显式 `cwd` 判断是否涉及外部工作目录。选择 `a` 允许一次、`p` 永久允许或 `d` 拒绝。交互式 Shell 还可按 `s` 在当前会话内复用授权，即使切换到其他会话再切回来也有效，退出 Shell 后失效。较长参数可用 `v` 展开。Windows 上按单键选择，其他终端输入选项后按 Enter。无交互终端时需要确认的调用会被拒绝。
 
 命令黑名单优先于所有模式和永久授权。内置条目包括 `format`、`diskpart`、`mkfs`、`mkfs.*`、`shutdown`、`reboot`、`poweroff` 和 `halt`。在 `config.toml` 的 `[permissions]` 段设置 `command_denylist = ["example.exe"]` 可以追加程序名。匹配忽略大小写和 Windows 后缀，并检查直接请求的名称及解析后的文件名。普通 Agent 和团队工作 Agent 使用同一份规则。黑名单的检查范围是 Agent 直接启动的程序。
 
